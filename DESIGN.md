@@ -266,7 +266,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ipconfig-linux-arm64 .
 ```
 
 - `.gitignore` 排除构建产物，源代码和文档进入 Git
-- 当前版本标签：`v1.0.0`
+- 当前版本标签：`v1.0.1`
 
 ## 7. 扩展点
 
