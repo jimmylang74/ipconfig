@@ -1,0 +1,8 @@
+# Build outputs
+/ipconfig
+/ipconfig-linux-amd64
+/ipconfig-linux-arm64
+
+# Go test/build artifacts
+*.test
+*.out

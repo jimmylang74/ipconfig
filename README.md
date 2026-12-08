@@ -1,0 +1,155 @@
+# ipconfig
+
+一个用 Go 编写的小工具，用于在 Linux 系统上自动探测当前网络环境，并输出综合报告（IP、网关、DNS、DNS 管理器等）。
+
+适用场景：当你不确定系统使用的是 `systemd-networkd`、`NetworkManager`、`systemd-resolved`、`dnsmasq` 还是 OpenWrt/Android 的机制时，可以直接运行它查看当前实际网络信息。
+
+## 功能
+
+- 自动识别系统类型（Ubuntu/Debian 等基于 `/etc/os-release` 的发行版、OpenWrt、Android）
+- 输出网卡与 IP 地址（IPv4/IPv6）
+- 输出默认网关（IPv4/IPv6）
+- 输出 DNS 信息：
+  - `/etc/resolv.conf`（含软链接目标、nameserver/search/options）
+  - 检测 DNS 管理器（如 `systemd-resolved`、`dnsmasq`、`unbound`、OpenWrt/Android 常见方式）
+  - 尽量给出“实际生效的上游 DNS”
+- 输出 IP / 网关 / DNS 的配置来源：是否通过 **DHCP** 获取（或静态/手动、SLAAC/RA、未知）
+- 输出网络管理器线索（`systemd-networkd`、`NetworkManager`、`netifd`、`netplan`、`ifupdown`、DHCP 客户端进程等）
+- 支持通过参数设置 IP 地址、默认网关、DNS（可只设置其中一项或多项）
+
+## 探测策略（简要）
+
+- **IP**：使用 Go 标准库 `net.Interfaces()`（不依赖 `ip` 命令）
+- **网关**：
+  1. 优先执行 `ip route show default` / `ip -6 route show default`
+  2. 回退读取 `/proc/net/route`（IPv4）和 `/proc/net/ipv6_route`（IPv6）
+- **DNS**：
+  1. 读取 `/etc/resolv.conf`
+  2. 若 `systemd-resolved` 处于活动状态，优先从 `resolvectl status` / `resolvectl dns` 提取当前/上游 DNS
+  3. 若 `/etc/resolv.conf` 只指向本地 stub（如 `127.0.0.53` / `127.0.0.1`），尝试读取常见上游文件（如 `/run/systemd/resolve/resolv.conf`、OpenWrt 的 `/tmp/resolv.conf.d/resolv.conf.auto`）
+  4. Android 环境下回退读取 `getprop net.dns*`
+
+> 说明：Linux 上没有通用的 `/proc` DNS 文件可直接读取；`/proc/net/route` 是 Linux 内核 procfs 提供的 IPv4 路由表接口（非 Ubuntu 特有），可作为无 `ip` 命令时的回退方案。
+
+### DHCP / 配置来源
+
+报告中的 `Configuration Source (DHCP/Static)` 会逐个网卡说明 IP、网关、DNS 是 **DHCP** 获取还是静态/手动配置：
+
+- **systemd-networkd**：读取 `/run/systemd/netif/leases/<ifindex>` 的 DHCP 租约，并与当前地址、默认网关、实际 DNS 对比
+- **NetworkManager**：读取租约文件，或通过 `nmcli` 的连接 `ipv4.method` / `ipv6.method` 判断
+- **OpenWrt**：解析 `/etc/config/network` 的 `proto`（`dhcp` / `static` / `dhcpv6` 等）
+- **ifupdown**：解析 `/etc/network/interfaces` 中的 `inet dhcp` / `inet static`
+- **Android**：读取 `getprop dhcp.<iface>.*`
+- **通用回退**：读取 `dhclient` / `dhcpcd` 租约文件
+- **IPv6**：无 DHCPv6 租约时，通过地址的 `dynamic` 标记识别 SLAAC/RA
+
+无法确定时会标记为 `unknown`，不会臆测为 DHCP。
+
+## 构建
+
+需要 Go（本项目 `go.mod` 使用 Go 1.22）。
+
+```bash
+cd ~/code/ipconfig
+go build -o ipconfig .
+```
+
+### 交叉编译（Linux amd64 / arm64）
+
+```bash
+cd ~/code/ipconfig
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ipconfig-linux-amd64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ipconfig-linux-arm64 .
+```
+
+## 安装
+
+### 当前用户安装（无需 root）
+
+```bash
+mkdir -p ~/.local/bin
+cp -f ./ipconfig ~/.local/bin/ipconfig
+chmod +x ~/.local/bin/ipconfig
+```
+
+确保 `~/.local/bin` 在 `PATH` 中。
+
+### 系统级安装（需要 root）
+
+```bash
+sudo install -m 0755 ./ipconfig /usr/local/bin/ipconfig
+```
+
+## 运行
+
+### 显示当前网络信息（不需要 root）
+
+```bash
+ipconfig
+```
+
+### 设置 IP / 网关 / DNS（需要 root）
+
+可以只设置其中一项，也可以同时设置多项：
+
+```bash
+# 只设置 IP（不带前缀时沿用该网卡当前前缀；无法推断则 IPv4 用 /24、IPv6 用 /64）
+sudo ipconfig -ip 192.168.10.50/24
+
+# 只设置网关
+sudo ipconfig -gw 192.168.10.1
+
+# 只设置 DNS（多个用逗号或空格分隔）
+sudo ipconfig -dns 8.8.8.8,1.1.1.1
+
+# 同时设置 IP、网关、DNS
+sudo ipconfig -ip 192.168.10.50/24 -gw 192.168.10.1 -dns 8.8.8.8,1.1.1.1
+
+# 指定网卡（默认自动检测默认路由网卡）
+sudo ipconfig -iface eth0 -ip 192.168.10.50/24
+```
+
+常用选项：
+
+| 选项 | 说明 |
+| --- | --- |
+| `-ip` | 设置 IP 地址，可带前缀 |
+| `-gw` | 设置默认网关（IPv4 / IPv6） |
+| `-dns` | 设置 DNS，多个用逗号或空格分隔 |
+| `-iface` | 指定网卡；默认使用默认路由所在网卡 |
+| `-flush` | 设置 IP 前清空该网卡同族全局地址（谨慎，可能中断连接） |
+
+设置时的 DNS 生效方式：
+
+- `systemd-resolved`：使用 `resolvectl`，通常只对当前运行状态生效，重启后可能恢复
+- **OpenWrt**：写入 UCI（`/etc/config/network`），提交并重载网络，可持久化
+- **NetworkManager**：使用 `nmcli` 修改连接配置
+- 其他环境：重写 `/etc/resolv.conf`，并备份为 `/etc/resolv.conf.ipconfig.bak`
+- **Android**：DNS 由系统 netd/系统设置管理，命令行不保证可修改；IP/网关在具备 root 时通过 `ip` 命令设置
+
+> 如果没有使用 `sudo`（或 Android 上没有先 `su`），程序会在修改前直接报权限错误，不会执行部分修改。
+> 某些系统上 `resolvectl` / `nmcli` 可能通过 polkit 授权，但本程序统一要求 root，以避免权限不一致。
+
+## 示例（本机 Ubuntu / systemd-resolved）
+
+```text
+Hostname                    : ubuntu2404
+OS                          : Ubuntu 24.04.4 LTS
+...
+Default Gateway (IPv4)      : default via 192.168.10.2 dev lan0 ...
+DNS Manager (detected)      : systemd-resolved
+resolv.conf                 : /etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf
+  nameserver                : 127.0.0.53
+DNS Servers (effective)
+  resolvectl current [lan0] : 192.168.10.2
+...
+Configuration Source (DHCP/Static)
+  lan0 (IPv4)               : IP=DHCP, Gateway=DHCP, DNS=DHCP  [systemd-networkd DHCP lease ...]
+  lan0 (IPv6)               : IP=SLAAC/RA, Gateway=unknown, DNS=unknown (RA/DHCPv6)  [dynamic IPv6 address]
+...
+```
+
+## 备注
+
+- 在某些精简容器/受限环境中，`/proc` 或部分命令可能不可用，程序会尽量回退并标注信息来源。
+- 输出中的“effective DNS”表示程序根据当前环境推断出的实际上游 DNS；若系统仅暴露本地 stub 且无可读上游来源，会明确标注。
