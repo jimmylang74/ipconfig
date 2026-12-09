@@ -882,9 +882,9 @@ func parseSetArgs() (setConfig, bool, error) {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { printUsage(fs.Name()) }
 	fs.StringVar(&cfg.ip, "ip", "", "set IP address (optionally with prefix, e.g. 192.168.1.10/24)")
-	fs.StringVar(&cfg.gw, "gw", "", "set default gateway (e.g. 192.168.1.1)")
-	fs.StringVar(&dnsRaw, "dns", "", "set DNS servers, separated by comma (e.g. 8.8.8.8,1.1.1.1)")
-	fs.StringVar(&cfg.iface, "iface", "", "interface to configure (default: auto-detect default-route interface)")
+	fs.StringVar(&cfg.gw, "gw", "", "set default gateway (applies to all usable interfaces when -iface is omitted)")
+	fs.StringVar(&dnsRaw, "dns", "", "set DNS servers, separated by comma (applies to all usable interfaces when -iface is omitted)")
+	fs.StringVar(&cfg.iface, "iface", "", "interface to configure (default: -ip/-dhcp use the default-route interface; -gw/-dns use all usable interfaces)")
 	fs.BoolVar(&cfg.flush, "flush", false, "flush existing global addresses of the same family before setting IP")
 	fs.BoolVar(&cfg.dhcp, "dhcp", false, "obtain IP, gateway and DNS via DHCP (fallback to previous values if DHCP fails)")
 
@@ -934,10 +934,13 @@ func printUsage(name string) {
         不带前缀时会沿用该网卡当前同族地址的前缀；无法推断时 IPv4 用 /24、IPv6 用 /64。
   -gw string
         设置默认网关，例如 192.168.1.1（支持 IPv4 / IPv6）。
+        未指定 -iface 时会应用到所有可用网卡。
   -dns string
         设置 DNS，多个用逗号或空格分隔，例如 8.8.8.8,1.1.1.1。
+        未指定 -iface 时会应用到所有可用网卡。
   -iface string
-        指定网卡（例如 eth0）。默认自动检测默认路由使用的网卡。
+        指定网卡（例如 eth0）。未指定时 -ip/-dhcp 使用默认路由网卡，
+        而 -gw/-dns 应用到所有可用网卡。
   -flush
         设置 IP 前先清空该网卡上同族的全局地址（谨慎使用，可能中断当前连接）。
   -dhcp
@@ -980,20 +983,36 @@ func applySetConfig(cfg setConfig) error {
 		return err
 	}
 
+	explicitIface := strings.TrimSpace(cfg.iface) != ""
 	iface := strings.TrimSpace(cfg.iface)
-	if iface == "" {
-		iface = defaultRouteInterface()
-	}
-	if iface != "" {
+	if explicitIface {
 		iface = resolveInterfaceName(iface)
 	}
 
-	if iface == "" && (cfg.ip != "" || len(cfg.dns) > 0) {
+	// IP and DHCP operate on a single interface. Without -iface, use the
+	// interface that currently carries the default route.
+	if !explicitIface && (cfg.ip != "" || cfg.dhcp) {
+		iface = defaultRouteInterface()
+	}
+	if (cfg.ip != "" || cfg.dhcp) && iface == "" {
 		return fmt.Errorf("无法自动检测默认路由网卡，请用 -iface 指定网卡（例如 -iface eth0）")
 	}
 	if iface != "" {
 		if _, err := net.InterfaceByName(iface); err != nil {
 			return fmt.Errorf("网卡不存在: %s", iface)
+		}
+	}
+
+	// Without -iface, gateway and DNS changes apply to every usable
+	// interface instead of only the auto-detected default-route interface.
+	var targetIfaces []string
+	if explicitIface {
+		targetIfaces = []string{iface}
+	} else if cfg.gw != "" || len(cfg.dns) > 0 {
+		targetIfaces = configurableInterfaces()
+		if len(targetIfaces) == 0 {
+			// No usable interface found; fall back to a global operation.
+			targetIfaces = []string{""}
 		}
 	}
 
@@ -1013,8 +1032,10 @@ func applySetConfig(cfg setConfig) error {
 		return fmt.Errorf("未找到 ip 命令，无法设置 IP 或网关")
 	}
 	if len(cfg.dns) > 0 {
-		if err := preflightDNS(iface); err != nil {
-			return err
+		for _, t := range dnsApplyTargets(targetIfaces) {
+			if err := preflightDNS(t); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1026,19 +1047,29 @@ func applySetConfig(cfg setConfig) error {
 	}
 
 	if cfg.gw != "" {
-		if err := setDefaultGateway(iface, cfg.gw); err != nil {
-			return err
+		for _, t := range targetIfaces {
+			if err := setDefaultGateway(t, cfg.gw); err != nil {
+				return err
+			}
 		}
 		fmt.Printf("已设置默认网关    : %s\n", cfg.gw)
+		if targetIfaces[0] != "" {
+			fmt.Printf("  应用到网卡      : %s\n", strings.Join(targetIfaces, ", "))
+		}
 	}
 
 	if len(cfg.dns) > 0 {
-		method, err := setDNSServers(iface, cfg.dns)
-		if err != nil {
-			return err
+		for _, t := range dnsApplyTargets(targetIfaces) {
+			method, err := setDNSServers(t, cfg.dns)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("已设置 DNS        : %s\n", strings.Join(cfg.dns, ", "))
+			if t != "" {
+				fmt.Printf("  应用到网卡      : %s\n", t)
+			}
+			fmt.Printf("DNS 生效方式      : %s\n", method)
 		}
-		fmt.Printf("已设置 DNS        : %s\n", strings.Join(cfg.dns, ", "))
-		fmt.Printf("DNS 生效方式      : %s\n", method)
 	}
 
 	if cfg.dhcp {
@@ -1083,6 +1114,31 @@ func defaultRouteInterface() string {
 		}
 	}
 	return ""
+}
+
+// configurableInterfaces lists interfaces that should receive gateway/DNS
+// settings when -iface is not specified. Loopback, down, address-less and
+// obviously virtual interfaces are skipped.
+func configurableInterfaces() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		if isLikelyVirtualIface(iface.Name) {
+			continue
+		}
+		if addrs, err := iface.Addrs(); err != nil || len(addrs) == 0 {
+			continue
+		}
+		out = append(out, iface.Name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func routeLineDev(line string) string {
@@ -1238,12 +1294,43 @@ func setDefaultGateway(iface, gw string) error {
 	return nil
 }
 
+// dnsApplyTargets returns the interfaces that DNS should be applied to.
+// When the system has no per-interface DNS backend, a single global target
+// ("") is enough because /etc/resolv.conf is shared by all interfaces.
+func dnsApplyTargets(ifaces []string) []string {
+	if perInterfaceDNS() {
+		return ifaces
+	}
+	return []string{""}
+}
+
+// perInterfaceDNS reports whether DNS is managed per interface on this system.
+func perInterfaceDNS() bool {
+	if isAndroid() {
+		return false
+	}
+	if systemctlIsActive("systemd-resolved") == "active" && commandExists("resolvectl") {
+		return true
+	}
+	if isOpenWrt() && commandExists("uci") {
+		return true
+	}
+	if networkManagerActive() && commandExists("nmcli") {
+		return true
+	}
+	return false
+}
+
 func setDNSServers(iface string, dns []string) (string, error) {
 	if isAndroid() {
 		return "", fmt.Errorf("Android 的 DNS 由系统 netd/系统设置管理，命令行无法可靠修改；请通过系统设置修改 DNS")
 	}
 	if systemctlIsActive("systemd-resolved") == "active" && commandExists("resolvectl") {
-		args := append([]string{"dns", iface}, dns...)
+		args := []string{"dns"}
+		if iface != "" {
+			args = append(args, iface)
+		}
+		args = append(args, dns...)
 		if _, err := runCmd("resolvectl", args...); err != nil {
 			return "", fmt.Errorf("通过 systemd-resolved 设置 DNS 失败: %v", err)
 		}
