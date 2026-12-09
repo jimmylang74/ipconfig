@@ -26,6 +26,7 @@ type setConfig struct {
 	dns   []string
 	iface string
 	flush bool
+	dhcp  bool
 }
 
 func main() {
@@ -885,6 +886,7 @@ func parseSetArgs() (setConfig, bool, error) {
 	fs.StringVar(&dnsRaw, "dns", "", "set DNS servers, separated by comma (e.g. 8.8.8.8,1.1.1.1)")
 	fs.StringVar(&cfg.iface, "iface", "", "interface to configure (default: auto-detect default-route interface)")
 	fs.BoolVar(&cfg.flush, "flush", false, "flush existing global addresses of the same family before setting IP")
+	fs.BoolVar(&cfg.dhcp, "dhcp", false, "obtain IP, gateway and DNS via DHCP (fallback to previous values if DHCP fails)")
 
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if err == flag.ErrHelp {
@@ -905,9 +907,12 @@ func parseSetArgs() (setConfig, bool, error) {
 		return cfg, false, fmt.Errorf("无法识别的参数: %s", strings.Join(fs.Args(), " "))
 	}
 
-	setMode := cfg.ip != "" || cfg.gw != "" || len(cfg.dns) > 0 || cfg.iface != "" || cfg.flush
-	if setMode && cfg.ip == "" && cfg.gw == "" && len(cfg.dns) == 0 {
-		return cfg, false, fmt.Errorf("请至少指定 -ip、-gw 或 -dns 中的一项")
+	setMode := cfg.ip != "" || cfg.gw != "" || len(cfg.dns) > 0 || cfg.iface != "" || cfg.flush || cfg.dhcp
+	if setMode && cfg.ip == "" && cfg.gw == "" && len(cfg.dns) == 0 && !cfg.dhcp {
+		return cfg, false, fmt.Errorf("请至少指定 -ip、-gw、-dns 或 -dhcp 中的一项")
+	}
+	if cfg.dhcp && (cfg.ip != "" || cfg.gw != "" || len(cfg.dns) > 0) {
+		return cfg, false, fmt.Errorf("-dhcp 不能与 -ip、-gw、-dns 同时使用")
 	}
 	if cfg.flush && cfg.ip == "" {
 		return cfg, false, fmt.Errorf("-flush 只能与 -ip 一起使用")
@@ -935,6 +940,8 @@ func printUsage(name string) {
         指定网卡（例如 eth0）。默认自动检测默认路由使用的网卡。
   -flush
         设置 IP 前先清空该网卡上同族的全局地址（谨慎使用，可能中断当前连接）。
+  -dhcp
+        通过 DHCP 获取 IP、网关和 DNS；若 DHCP 失败，将回退到设置前的值。
   -h, --help
         显示本帮助。
 
@@ -1032,6 +1039,13 @@ func applySetConfig(cfg setConfig) error {
 		}
 		fmt.Printf("已设置 DNS        : %s\n", strings.Join(cfg.dns, ", "))
 		fmt.Printf("DNS 生效方式      : %s\n", method)
+	}
+
+	if cfg.dhcp {
+		if err := applyDHCPWithFallback(iface); err != nil {
+			return err
+		}
+		fmt.Printf("已通过 DHCP 获取配置 (网卡 %s)\n", iface)
 	}
 	return nil
 }
@@ -1320,6 +1334,96 @@ func setDNSOpenWrt(iface string, dns []string) error {
 		_, _ = runCmd("/etc/init.d/dnsmasq", "restart")
 	}
 	return nil
+}
+
+func applyDHCP(iface string) error {
+	// Try common DHCP clients.
+	if isOpenWrt() && commandExists("udhcpc") {
+		// BusyBox udhcpc
+		_, err := runCmd("udhcpc", "-i", iface, "-n", "-q", "-t", "5", "-T", "2")
+		if err == nil {
+			return nil
+		}
+	}
+	if commandExists("dhclient") {
+		_, _ = runCmd("ip", "addr", "flush", "dev", iface, "scope", "global")
+		_, err := runCmd("dhclient", "-v", iface)
+		if err == nil {
+			return nil
+		}
+	}
+	if commandExists("dhcpcd") {
+		_, err := runCmd("dhcpcd", "-n", iface)
+		if err == nil {
+			return nil
+		}
+	}
+	if commandExists("udhcpc") {
+		_, err := runCmd("udhcpc", "-i", iface, "-n", "-q", "-t", "5", "-T", "2")
+		if err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("no working DHCP client succeeded (tried dhclient/dhcpcd/udhcpc)")
+}
+
+func applyDHCPWithFallback(iface string) error {
+	// Snapshot current state (best effort)
+	prevCIDRs := currentGlobalCIDRs(iface, true) // IPv4 only for simplicity
+	prevGW4 := currentDefaultGateway(iface, true)
+
+	if err := applyDHCP(iface); err != nil {
+		// Fallback: restore previous IP/gateway
+		if len(prevCIDRs) > 0 && commandExists("ip") {
+			_, _ = runCmd("ip", "addr", "flush", "dev", iface, "scope", "global")
+			for _, c := range prevCIDRs {
+				_, _ = runCmd("ip", "addr", "replace", c, "dev", iface)
+			}
+			if prevGW4 != "" {
+				_, _ = runCmd("ip", "route", "replace", "default", "via", prevGW4, "dev", iface)
+			}
+			return fmt.Errorf("DHCP 获取失败，已尝试回退到设置前的 IP/网关（%v）: %v", strings.Join(prevCIDRs, ","), err)
+		}
+		return fmt.Errorf("DHCP 获取失败，且无可用的回退信息: %v", err)
+	}
+	return nil
+}
+
+func currentGlobalCIDRs(iface string, v4 bool) []string {
+	ifaceObj, err := net.InterfaceByName(iface)
+	if err != nil {
+		return nil
+	}
+	addrs, err := ifaceObj.Addrs()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, a := range addrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		if ipnet.IP.IsLoopback() || ipnet.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		isV4 := ipnet.IP.To4() != nil
+		if isV4 != v4 {
+			continue
+		}
+		ones, _ := ipnet.Mask.Size()
+		out = append(out, fmt.Sprintf("%s/%d", ipnet.IP.String(), ones))
+	}
+	return out
+}
+
+func currentDefaultGateway(iface string, v4 bool) string {
+	if v4 {
+		m := defaultRouteMap("4")
+		return m[iface]
+	}
+	m := defaultRouteMap("6")
+	return m[iface]
 }
 
 func findUCINetworkSection(iface string) string {
