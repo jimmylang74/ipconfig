@@ -884,11 +884,11 @@ func parseSetArgs() (setConfig, bool, error) {
 	fs.StringVar(&cfg.ip, "ip", "", "set IP address (optionally with prefix, e.g. 192.168.1.10/24)")
 	fs.StringVar(&cfg.gw, "gw", "", "set default gateway (applies to all usable interfaces when -iface is omitted)")
 	fs.StringVar(&dnsRaw, "dns", "", "set DNS servers, separated by comma (applies to all usable interfaces when -iface is omitted)")
-	fs.StringVar(&cfg.iface, "iface", "", "interface to configure (default: -ip/-dhcp use the default-route interface; -gw/-dns use all usable interfaces)")
+	fs.StringVar(&cfg.iface, "iface", "", "interface to configure (default: -ip uses the default-route interface; -gw/-dns/-dhcp use all usable interfaces when omitted)")
 	fs.BoolVar(&cfg.flush, "flush", false, "flush existing global addresses of the same family before setting IP")
 	fs.BoolVar(&cfg.dhcp, "dhcp", false, "obtain IP, gateway and DNS via DHCP (fallback to previous values if DHCP fails)")
 
-	if err := fs.Parse(os.Args[1:]); err != nil {
+	if err := fs.Parse(normalizeSetArgs(os.Args[1:])); err != nil {
 		if err == flag.ErrHelp {
 			os.Exit(0)
 		}
@@ -920,6 +920,43 @@ func parseSetArgs() (setConfig, bool, error) {
 	return cfg, setMode, nil
 }
 
+// normalizeSetArgs supports the shorthand `-gw -dns 1.2.3.4` meaning "set both
+// gateway and DNS to the same value". It rewrites args before flag parsing so
+// flag's normal "-flag value" behavior doesn't consume "-dns" as -gw's value.
+func normalizeSetArgs(args []string) []string {
+	out := make([]string, 0, len(args)+1)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-gw" || a == "--gw" {
+			// -gw -dns <value>  =>  -gw <value> -dns <value>
+			if i+2 < len(args) && (args[i+1] == "-dns" || args[i+1] == "--dns") && isFlagValueToken(args[i+2]) {
+				out = append(out, a, args[i+2], args[i+1], args[i+2])
+				i += 2
+				continue
+			}
+		}
+		if a == "-dns" || a == "--dns" {
+			// -dns -gw <value>  =>  -dns <value> -gw <value>
+			if i+2 < len(args) && (args[i+1] == "-gw" || args[i+1] == "--gw") && isFlagValueToken(args[i+2]) {
+				out = append(out, a, args[i+2], args[i+1], args[i+2])
+				i += 2
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func isFlagValueToken(s string) bool {
+	if s == "" || s == "--" {
+		return false
+	}
+	// Treat "-1..." as a value only if it doesn't look like a known flag name;
+	// in practice our values (IPs) don't start with '-'.
+	return !strings.HasPrefix(s, "-")
+}
+
 func printUsage(name string) {
 	fmt.Fprintf(os.Stderr, `用法:
   %s
@@ -939,21 +976,24 @@ func printUsage(name string) {
         设置 DNS，多个用逗号或空格分隔，例如 8.8.8.8,1.1.1.1。
         未指定 -iface 时会应用到所有可用网卡。
   -iface string
-        指定网卡（例如 eth0）。未指定时 -ip/-dhcp 使用默认路由网卡，
-        而 -gw/-dns 应用到所有可用网卡。
+        指定网卡（例如 eth0）。未指定时 -ip 使用默认路由网卡，
+        而 -gw/-dns/-dhcp 应用到所有可用网卡。
   -flush
         设置 IP 前先清空该网卡上同族的全局地址（谨慎使用，可能中断当前连接）。
   -dhcp
         通过 DHCP 获取 IP、网关和 DNS；若 DHCP 失败，将回退到设置前的值。
+        未指定 -iface 时会对所有可用网卡分别执行 DHCP。
   -h, --help
         显示本帮助。
 
 注意:
   - 修改 IP/网关/DNS 需要 root 权限，请使用 sudo 运行，例如：
       sudo %s -ip 192.168.1.10/24 -gw 192.168.1.1 -dns 8.8.8.8,1.1.1.1
+  - 可用简写同时设置相同的网关和 DNS，例如：
+      sudo %s -gw -dns 192.168.10.3
   - 不带任何参数时只显示信息，不会修改任何配置。
   - 通过 systemd-resolved 设置的 DNS 通常只在当前运行状态生效，重启后可能恢复。
-`, name, name, name)
+`, name, name, name, name)
 }
 
 func parseDNSParam(s string) ([]string, error) {
@@ -989,13 +1029,13 @@ func applySetConfig(cfg setConfig) error {
 		iface = resolveInterfaceName(iface)
 	}
 
-	// IP and DHCP operate on a single interface. Without -iface, use the
-	// interface that currently carries the default route.
-	if !explicitIface && (cfg.ip != "" || cfg.dhcp) {
+	// IP operates on a single interface. Without -iface, use the interface
+	// that currently carries the default route.
+	if !explicitIface && cfg.ip != "" {
 		iface = defaultRouteInterface()
-	}
-	if (cfg.ip != "" || cfg.dhcp) && iface == "" {
-		return fmt.Errorf("无法自动检测默认路由网卡，请用 -iface 指定网卡（例如 -iface eth0）")
+		if iface == "" {
+			return fmt.Errorf("无法自动检测默认路由网卡，请用 -iface 指定网卡（例如 -iface eth0）")
+		}
 	}
 	if iface != "" {
 		if _, err := net.InterfaceByName(iface); err != nil {
@@ -1003,16 +1043,15 @@ func applySetConfig(cfg setConfig) error {
 		}
 	}
 
-	// Without -iface, gateway and DNS changes apply to every usable
-	// interface instead of only the auto-detected default-route interface.
+	// Without -iface, gateway/DNS/DHCP apply to every usable interface
+	// instead of only the auto-detected default-route interface.
 	var targetIfaces []string
 	if explicitIface {
 		targetIfaces = []string{iface}
-	} else if cfg.gw != "" || len(cfg.dns) > 0 {
+	} else if cfg.gw != "" || len(cfg.dns) > 0 || cfg.dhcp {
 		targetIfaces = configurableInterfaces()
 		if len(targetIfaces) == 0 {
-			// No usable interface found; fall back to a global operation.
-			targetIfaces = []string{""}
+			return fmt.Errorf("未找到可配置的网卡，请用 -iface 指定网卡（例如 -iface eth0）")
 		}
 	}
 
@@ -1073,10 +1112,12 @@ func applySetConfig(cfg setConfig) error {
 	}
 
 	if cfg.dhcp {
-		if err := applyDHCPWithFallback(iface); err != nil {
-			return err
+		for _, t := range targetIfaces {
+			if err := applyDHCPWithFallback(t); err != nil {
+				return err
+			}
+			fmt.Printf("已通过 DHCP 获取配置 (网卡 %s)\n", t)
 		}
-		fmt.Printf("已通过 DHCP 获取配置 (网卡 %s)\n", iface)
 	}
 	return nil
 }
@@ -1281,12 +1322,43 @@ func setDefaultGateway(iface, gw string) error {
 	if !commandExists("ip") {
 		return fmt.Errorf("未找到 ip 命令，无法设置网关")
 	}
-	args := []string{"route", "replace", "default", "via", gw}
-	if ip := net.ParseIP(gw); ip != nil && ip.To4() == nil {
-		args = []string{"-6", "route", "replace", "default", "via", gw}
+	ip := net.ParseIP(gw)
+	if ip == nil {
+		return fmt.Errorf("无效的网关地址: %s", gw)
 	}
+	family := "-4"
+	if ip.To4() == nil {
+		family = "-6"
+	}
+
+	// Remove existing default routes for this interface/family before adding
+	// the new one. This avoids stale routes (e.g. DHCP defaults with a
+	// different metric) lingering alongside the configured gateway.
+	if iface != "" {
+		for i := 0; i < 10; i++ {
+			if _, err := runCmd("ip", family, "route", "del", "default", "dev", iface); err != nil {
+				break
+			}
+		}
+	} else {
+		// Global (no iface): clear existing defaults for this family so we
+		// don't leave conflicting routes behind.
+		for i := 0; i < 10; i++ {
+			if _, err := runCmd("ip", family, "route", "del", "default"); err != nil {
+				break
+			}
+		}
+	}
+
+	args := []string{family, "route", "replace", "default", "via", gw}
 	if iface != "" {
 		args = append(args, "dev", iface)
+		// Give each interface a stable metric so multiple per-interface
+		// default routes can coexist (replace without metric may overwrite
+		// another interface's default route).
+		if ifi, err := net.InterfaceByName(iface); err == nil && ifi.Index > 0 {
+			args = append(args, "metric", strconv.Itoa(100+ifi.Index))
+		}
 	}
 	if _, err := runCmd("ip", args...); err != nil {
 		return fmt.Errorf("设置默认网关失败: %v", err)

@@ -95,7 +95,8 @@ ipconfig
 - `-ip`、`-gw`、`-dns` 参数顺序无关；至少要指定 `-ip`、`-gw`、`-dns` 或 `-dhcp` 中的一项
 - `-dhcp` 不能与 `-ip`、`-gw`、`-dns` 同时使用
 - `-iface` 和 `-flush` 是可选修饰项，不能单独使用
-- 未指定 `-iface` 时，`-ip` / `-dhcp` 使用默认路由网卡；`-gw` / `-dns` 会应用到所有可用网卡，而不是只作用于第一块网卡
+- 未指定 `-iface` 时，`-ip` 使用默认路由网卡；`-gw` / `-dns` / `-dhcp` 会应用到所有可用网卡，而不是只作用于第一块网卡
+- 支持简写 `-gw -dns <同一个IP>`，同时将网关和 DNS 设为同一个地址
 
 ```bash
 # 只设置 IP（不带前缀时沿用该网卡当前前缀；无法推断则 IPv4 用 /24、IPv6 用 /64）
@@ -106,6 +107,9 @@ sudo ipconfig -gw 192.168.10.1
 
 # 只设置 DNS（多个用逗号或空格分隔；未指定 -iface 时应用到所有可用网卡）
 sudo ipconfig -dns 8.8.8.8,1.1.1.1
+
+# 同时把网关和 DNS 设为同一个地址（简写）
+sudo ipconfig -gw -dns 192.168.10.3
 
 # 设置其中两项：IP + 网关
 sudo ipconfig -ip 192.168.10.50/24 -gw 192.168.10.1
@@ -120,6 +124,7 @@ sudo ipconfig -ip 192.168.10.50/24 -gw 192.168.10.1 -dns 8.8.8.8,1.1.1.1
 sudo ipconfig -iface eth0 -ip 192.168.10.50/24
 
 # 从 DHCP 获取 IP、网关、DNS；若 DHCP 失败，将回退到设置前的值
+# 未指定 -iface 时会对所有可用网卡分别执行 DHCP
 sudo ipconfig -dhcp
 sudo ipconfig -iface eth0 -dhcp
 ```
@@ -131,8 +136,8 @@ sudo ipconfig -iface eth0 -dhcp
 | `-ip` | 设置 IP 地址，可带前缀 |
 | `-gw` | 设置默认网关（IPv4 / IPv6） |
 | `-dns` | 设置 DNS，多个用逗号或空格分隔 |
-| `-dhcp` | 通过 DHCP 获取 IP、网关和 DNS；DHCP 失败时回退到设置前的值 |
-| `-iface` | 指定网卡；未指定时 `-ip`/`-dhcp` 使用默认路由网卡，`-gw`/`-dns` 应用于所有可用网卡 |
+| `-dhcp` | 通过 DHCP 获取 IP、网关和 DNS；DHCP 失败时回退到设置前的值；未指定 `-iface` 时对所有可用网卡分别执行 |
+| `-iface` | 指定网卡；未指定时 `-ip` 使用默认路由网卡，`-gw`/`-dns`/`-dhcp` 应用于所有可用网卡 |
 | `-flush` | 设置 IP 前清空该网卡同族全局地址（谨慎，可能中断连接） |
 
 设置时的 DNS 生效方式：
