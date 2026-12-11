@@ -140,13 +140,28 @@ sudo ipconfig -iface eth0 -dhcp
 | `-iface` | 指定网卡；未指定时 `-ip` 使用默认路由网卡，`-gw`/`-dns`/`-dhcp` 应用于所有可用网卡 |
 | `-flush` | 设置 IP 前清空该网卡同族全局地址（谨慎，可能中断连接） |
 
-设置时的 DNS 生效方式：
+设置时的 DNS / 网关生效方式（按“谁实际管理该网卡”选择后端，而不是只看哪个解析器在运行）：
 
-- `systemd-resolved`：使用 `resolvectl`，通常只对当前运行状态生效，重启后可能恢复
-- **OpenWrt**：写入 UCI（`/etc/config/network`），提交并重载网络，可持久化
-- **NetworkManager**：使用 `nmcli` 修改连接配置
+- **systemd-networkd（含 systemd-resolved）**：会写入对应 `.network` 文件的 drop-in：
+  - DNS：`90-ipconfig-dns.conf`，设置 `[Network] DNS=...` 并关闭 DHCPv4 / DHCPv6 / IPv6 RA 下发的 DNS（`UseDNS=false`）
+  - 网关：`90-ipconfig-gw.conf`，关闭 DHCP/RA 下发的默认路由，并添加静态 `[Route]`
+
+  随后执行 `networkctl reload` + `networkctl reconfigure <iface>` 立即生效。配置可持久化，DHCP/RA 不会再在几秒后把 DNS 或网关改回去。
+
+  > 注意：`-gw` 会关闭 DHCPv4 下发的路由（包括 classless static routes）并改用设置的默认网关；`networkctl reconfigure` 也可能让之前仅通过运行时设置的 IP 失效，建议把 `-ip` 与 `-dns`/`-gw` 放在同一次命令中执行。
+- **NetworkManager（即使 systemd-resolved 同时存在）**：优先通过 `nmcli` 修改连接配置并重新激活：
+  - DNS：`ipv4.dns` / `ipv6.dns`，并设置 `ignore-auto-dns yes`
+  - 网关：`ipv4.gateway` / `ipv6.gateway`，并设置 `ignore-auto-routes yes`
+  - 改动项会记录在 `/var/lib/ipconfig/`，`-dhcp` 只恢复 ipconfig 改过的连接
+- **OpenWrt**：写入 UCI（`/etc/config/network`），提交并重载网络，可持久化：
+  - DNS：`peerdns=0` + `dns` 列表
+  - 网关：静态接口写 `gateway`/`ip6gw`；DHCP 接口关闭 `defaultroute` 并新增 `route`/`route6` 默认路由
+  - 修改前的值会一并记录，`-dhcp` 时尽量恢复原配置
+- **仅 systemd-resolved（没有 systemd-networkd，也没有 NetworkManager 管理该网卡）**：使用 `resolvectl`，只对当前运行状态生效，重启或网络重新配置后可能恢复
 - 其他环境：重写 `/etc/resolv.conf`，并备份为 `/etc/resolv.conf.ipconfig.bak`
 - **Android**：DNS 由系统 netd/系统设置管理，命令行不保证可修改；IP/网关在具备 root 时通过 `ip` 命令设置
+
+使用 `-dhcp` 时，会先移除 ipconfig 写入的持久配置（systemd-networkd drop-in、NetworkManager 连接修改、OpenWrt UCI 覆盖），再让 DHCP 重新下发 DNS/网关；未指定 `-iface` 时会扫描所有可用网卡，并清理残留的 `90-ipconfig-*.conf`。在 systemd-networkd 管理的网卡上会使用 `networkctl reconfigure`，不再额外启动 `dhcpcd`/`dhclient` 后台进程。
 
 > 如果没有使用 `sudo`（或 Android 上没有先 `su`），程序会在修改前直接报权限错误，不会执行部分修改。
 > 某些系统上 `resolvectl` / `nmcli` 可能通过 polkit 授权，但本程序统一要求 root，以避免权限不一致。
@@ -172,5 +187,7 @@ Configuration Source (DHCP/Static)
 
 ## 备注
 
+- 在 systemd-networkd 管理的网卡上，`-dns`/`-gw` 会写入 `/etc/systemd/network/*.network.d/90-ipconfig-*.conf`，并通过 `networkctl reconfigure` 生效；该过程可能造成短暂网络中断。NetworkManager/OpenWrt 同样会修改持久配置并重新激活链接，也可能短暂断网。
+- 如果系统上还有其他 DHCP 客户端（例如之前运行过的 `dhcpcd`）在后台管理同一网卡，它仍可能通过 `resolvconf` 把 DNS 改回 DHCP 下发的值；可先停止该进程再重试。
 - 在某些精简容器/受限环境中，`/proc` 或部分命令可能不可用，程序会尽量回退并标注信息来源。
 - 输出中的“effective DNS”表示程序根据当前环境推断出的实际上游 DNS；若系统仅暴露本地 stub 且无可读上游来源，会明确标注。

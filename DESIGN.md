@@ -162,10 +162,12 @@ applySetConfig()
   │     - 未指定时，网关/DNS 使用所有可用网卡
   ├─ 3. 校验网卡存在、IP/网关格式
   ├─ 4. 预检查 DNS 设置能力（避免部分修改）
-  ├─ 5. 设置 IP     （如指定）
-  ├─ 6. 设置网关   （如指定，逐个目标网卡）
-  ├─ 7. 设置 DNS    （如指定，逐个目标网卡）
-  └─ 8. 输出每项结果和 DNS 生效方式
+  ├─ 5. 持久化：按网卡的实际管理者（networkd/NetworkManager/OpenWrt）写入
+  │        DNS/网关覆盖并重载（-dhcp 时先移除这些覆盖；必须在设置 IP 之前完成）
+  ├─ 6. 设置 IP     （如指定）
+  ├─ 7. 设置网关   （如指定，逐个目标网卡；同时应用运行时 ip route）
+  ├─ 8. 设置 DNS    （如指定，逐个目标网卡；同时应用运行时 resolvectl）
+  └─ 9. 输出每项结果和 DNS 生效方式
 ```
 
 ### 4.3 权限模型
@@ -214,17 +216,64 @@ ip -6 route replace default via <gw> dev <iface>
 - 未指定 `-iface` 时会对所有可用网卡逐个执行默认路由设置；若没有可用网卡则退化为不指定 `dev`，由系统选择
 - 如果无法确定网卡，IPv4 允许多数情况下由系统选择；IPv6 链路本地网关通常需要显式 `-iface`
 
+当网卡由 **systemd-networkd** 管理时，除运行时 `ip route` 外还会写入持久 drop-in `90-ipconfig-gw.conf`：
+
+- IPv4 网关：关闭 DHCPv4 下发路由，并添加默认路由
+  ```ini
+  [DHCPv4]
+  UseRoutes=false
+
+  [Route]
+  Destination=0.0.0.0/0
+  Gateway=<gw>
+  GatewayOnLink=true
+  Metric=<100+ifindex>
+  ```
+- IPv6 网关：关闭 RA 下发默认网关（保留 RA 前缀路由），并添加默认路由
+  ```ini
+  [IPv6AcceptRA]
+  UseGateway=false
+
+  [Route]
+  Destination=::/0
+  Gateway=<gw>
+  GatewayOnLink=true
+  Metric=<100+ifindex>
+  ```
+
+随后 `networkctl reload` + `networkctl reconfigure <iface>`，避免 DHCP 续租或 RA 把默认路由改回 DHCP 下发的网关。持久化步骤在设置 IP 之前执行，防止 `reconfigure` 把刚设置的 IP 覆盖掉。
+
+当网卡由 **NetworkManager** 管理时，使用连接配置持久化网关：
+
+```bash
+nmcli connection modify <con> ipv4.gateway <gw> ipv4.ignore-auto-routes yes
+nmcli connection modify <con> ipv6.gateway <gw> ipv6.ignore-auto-routes yes
+nmcli connection up <con>
+```
+
+`ignore-auto-routes yes` 阻止 DHCP/RA 再次安装默认路由；连接名和改动项记录在 `/var/lib/ipconfig/nm-<iface>`，供 `-dhcp` 精确回退。
+
+当系统是 **OpenWrt** 时，通过 UCI 持久化：
+
+- 静态接口：写 `network.<section>.gateway`（IPv4）或 `ip6gw`（IPv6）
+- DHCP/DHCPv6 接口：设置 `defaultroute=0` 阻止 netifd 安装租约默认路由，并新增命名路由段
+  ```bash
+  uci set network.ipconfig_gw4=route
+  uci set network.ipconfig_gw4.interface=<section>
+  uci set network.ipconfig_gw4.target=0.0.0.0/0
+  uci set network.ipconfig_gw4.gateway=<gw>
+  uci set network.ipconfig_gw4.metric=100
+  ```
+
+  修改前的 `gateway`/`ip6gw`/`defaultroute` 会记录在 `ipconfig_prev_*` 选项中，`-dhcp` 时恢复。
+
 ### 4.6 设置 DNS
 
-DNS 设置按环境选择策略，优先级如下。未指定 `-iface` 时，DNS 会应用到所有可用网卡；不使用网卡维度的 `/etc/resolv.conf` 回退只执行一次：
+DNS 设置按“谁实际管理该网卡”选择后端，优先级如下。未指定 `-iface` 时，DNS 会应用到所有可用网卡；不使用网卡维度的 `/etc/resolv.conf` 回退只执行一次：
 
-1. **systemd-resolved + resolvectl**
-   ```bash
-   resolvectl dns <iface> <dns...>
-   resolvectl flush-caches
-   ```
-   - 通常只对当前运行状态生效，重启或网络重新配置后可能恢复
-   - 未指定 `-iface` 且没有可用网卡时使用全局 `resolvectl dns <dns...>`
+1. **Android**
+   - DNS 由系统 `netd`/系统设置管理，命令行无法可靠修改
+   - 返回明确错误，提示通过系统设置修改
 2. **OpenWrt + uci**
    ```bash
    uci set network.<section>.peerdns=0
@@ -236,16 +285,41 @@ DNS 设置按环境选择策略，优先级如下。未指定 `-iface` 时，DNS
    ```
    - 可持久化到 `/etc/config/network`
    - 会自动把 Linux 网卡名映射到 OpenWrt UCI 接口段
-3. **NetworkManager + nmcli**
+3. **systemd-networkd + systemd-resolved（持久化）**
+   - 找到网卡当前使用的 `.network` 文件（`networkctl status <iface>` 的 `Network File:`），在 `/etc/systemd/network/<name>.network.d/` 写入 `90-ipconfig-dns.conf`：
+     ```ini
+     [Network]
+     DNS=
+     DNS=<dns...>
+
+     [DHCPv4]
+     UseDNS=false
+
+     [DHCPv6]
+     UseDNS=false
+
+     [IPv6AcceptRA]
+     UseDNS=false
+     ```
+   - `networkctl reload`
+   - `networkctl reconfigure <iface>`，让 networkd 立即按新配置重配网卡
+   - 这样 DHCP 续租或 IPv6 RA 不会再把运行时的 DNS 改回 DHCP 下发的值；重启后仍然生效
+   - 若 systemd-resolved 同时运行，还会执行 `resolvectl dns <iface> <dns...>` + `flush-caches` 立即刷新运行时状态
+4. **NetworkManager + nmcli（即使 systemd-resolved 同时存在）**
    - 修改连接配置：`ipv4.dns` / `ipv6.dns`
    - 设置 `ignore-auto-dns yes`
    - 重新激活连接
-4. **通用回退：重写 `/etc/resolv.conf`**
+   - 改动项记录在 `/var/lib/ipconfig/nm-<iface>`，供 `-dhcp` 回退
+5. **仅 systemd-resolved + resolvectl**
+   ```bash
+   resolvectl dns <iface> <dns...>
+   resolvectl flush-caches
+   ```
+   - 没有 systemd-networkd 或 NetworkManager 管理该网卡时使用；通常只对当前运行状态生效，重启或网络重新配置后可能恢复
+   - 未指定 `-iface` 且没有可用网卡时使用全局 `resolvectl dns <dns...>`
+6. **通用回退：重写 `/etc/resolv.conf`**
    - 保留原文件中的 `search` / `options` 等非 `nameserver` 行
    - 备份原文件为 `/etc/resolv.conf.ipconfig.bak`
-5. **Android**
-   - DNS 由系统 `netd`/系统设置管理，命令行无法可靠修改
-   - 返回明确错误，提示通过系统设置修改
 
 为了避免“IP 设置成功、DNS 才报不支持”的部分修改，`applySetConfig()` 在设置 IP/网关前会先做 DNS 预检查：
 
@@ -259,7 +333,15 @@ DNS 设置按环境选择策略，优先级如下。未指定 `-iface` 时，DNS
 当用户传入 `-dhcp` 时：
 
 - 与 `-ip/-gw/-dns` 互斥（参数解析阶段拒绝）
-- 程序尝试调用常见 DHCP 客户端获取 IP/网关/DNS（例如 `udhcpc`、`dhclient`、`dhcpcd`），具体取决于系统可用命令
+- 先移除 ipconfig 写入的持久覆盖：
+  - systemd-networkd：删除 `90-ipconfig-*.conf`；即使 networkd 当前未运行也会删除，避免服务下次启动后旧配置复活
+  - NetworkManager：仅恢复记录在 `/var/lib/ipconfig/` 中的连接，切回 DHCP 并清除 ipconfig 写入的静态 DNS/网关
+  - OpenWrt：恢复 `dns`/`peerdns`/`gateway`/`ip6gw`/`defaultroute` 等被修改的选项
+- 未指定 `-iface` 时会扫描所有可用网卡，并额外清理残留的 `90-ipconfig-*.conf`
+- 若网卡由 **systemd-networkd** 管理，使用 `networkctl reconfigure <iface>` 由 networkd 重新获取 DHCP，不再启动第二个 DHCP 客户端
+- 否则程序尝试调用常见 DHCP 客户端获取 IP/网关/DNS（例如 `udhcpc`、`dhclient -1`、`dhcpcd`），具体取决于系统可用命令：
+  - `dhclient` 使用 `-1` 只尝试一次，避免留下后台进程
+  - `dhcpcd` 若已有守护进程则用 `-n` 触发重绑定；若没有，则用 `-p -w` 获取租约后再用 `-x` 退出，避免残留后台守护进程
 - 若 DHCP 获取失败，会返回错误，并尽量保持设置前的配置（不保证所有管理器场景下都能“回滚”，但不会在成功后再改回旧值；实现上采用“先尝试 DHCP”并在失败时报错退出）
 - 成功后输出：`已通过 DHCP 获取配置 (网卡 <iface>)`
 
@@ -285,7 +367,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ipconfig-linux-arm64 .
 ```
 
 - `.gitignore` 排除构建产物，源代码和文档进入 Git
-- 当前版本标签：`v1.0.1`
+- 当前版本标签：`v1.0.5`
 
 ## 7. 扩展点
 
@@ -305,8 +387,11 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ipconfig-linux-arm64 .
 ## 8. 已知限制
 
 - **Android**：DNS 修改不作为支持能力；IP/网关依赖 root 和系统自带的 `ip` 命令
-- **systemd-resolved**：DNS 修改通常不持久化，重启后可能恢复
-- **OpenWrt**：UCI 接口段与 Linux 网卡名通过 `device` / `ifname` 匹配；特殊 DSA/PPPoE 配置可能需要显式 `-iface`
+- **systemd-resolved**：只有在没有 systemd-networkd / NetworkManager 管理网卡时才是纯运行时修改，重启后可能恢复；其他场景会写入持久配置
+- **systemd-networkd drop-in**：写入 `/etc/systemd/network/<name>.network.d/`，依赖 `networkctl` 与 `systemd-networkd`；`networkctl reconfigure` 可能造成短暂的网络中断
+- **NetworkManager**：持久化需要重新激活连接（`nmcli connection up`），可能造成短暂断网；网关使用 `ipv4.gateway`/`ipv6.gateway` 时需要连接本身有地址，若连接完全由外部脚本管理则仍以运行时 `ip route` 为准。`-dhcp` 的精确回退依赖 `/var/lib/ipconfig/` 中的记录，该目录被清理后只能按连接名尽力恢复
+- **OpenWrt**：UCI 接口段与 Linux 网卡名通过 `device` / `ifname` 匹配；特殊 DSA/PPPoE 配置可能需要显式 `-iface`。DHCP 接口的网关覆盖通过关闭 `defaultroute` 并新增默认路由实现，若用户同时有自定义路由策略需自行调整 `metric`
+- **残留 DHCP 客户端**：如果系统上已有其他 DHCP 客户端（例如之前手动启动的 `dhcpcd`）在运行，它仍可能通过 `resolvconf` 覆盖 DNS；`ipconfig` 不会再主动留下这类后台进程
 - **DHCP 判断**：依赖租约文件可读性；非 root 时部分 NetworkManager 租约可能不可读，此时会回退到 `nmcli` 或显示 `unknown`
 - **多条默认路由**：报告会列出多条；DHCP 匹配按网卡分别进行，同一网卡只取第一条默认网关
 - **IPv6 DNS 来源**：RA 与 DHCPv6 提供的 DNS 在部分系统上无法区分，因此标记为未知来源

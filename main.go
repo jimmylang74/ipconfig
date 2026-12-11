@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type kv struct {
@@ -1078,6 +1079,32 @@ func applySetConfig(cfg setConfig) error {
 		}
 	}
 
+	// Persist DNS/gateway overrides through the manager that owns each link
+	// before touching runtime state. Reactivating a managed link can reset
+	// addresses, so this must happen before setInterfaceIP().
+	persisted := map[string]persistOutcome{}
+	if cfg.dhcp {
+		if removed := removeOverrides(targetIfaces, !explicitIface); len(removed) > 0 {
+			fmt.Printf("已移除持久覆盖    : %s\n", strings.Join(removed, ", "))
+		}
+	} else if cfg.gw != "" || len(cfg.dns) > 0 {
+		persisted = persistOverrides(targetIfaces, cfg.gw, cfg.dns)
+		var names []string
+		for name, oc := range persisted {
+			what := "DNS+网关"
+			if oc.dns && !oc.gw {
+				what = "DNS"
+			} else if !oc.dns && oc.gw {
+				what = "网关"
+			}
+			names = append(names, name+"("+what+")")
+		}
+		sort.Strings(names)
+		if len(names) > 0 {
+			fmt.Printf("已写入持久配置    : %s\n", strings.Join(names, ", "))
+		}
+	}
+
 	if cidr != "" {
 		if err := setInterfaceIP(iface, cidr, cfg.flush); err != nil {
 			return err
@@ -1099,7 +1126,7 @@ func applySetConfig(cfg setConfig) error {
 
 	if len(cfg.dns) > 0 {
 		for _, t := range dnsApplyTargets(targetIfaces) {
-			method, err := setDNSServers(t, cfg.dns)
+			method, err := setDNSServers(t, cfg.dns, persisted[t].dns)
 			if err != nil {
 				return err
 			}
@@ -1366,6 +1393,594 @@ func setDefaultGateway(iface, gw string) error {
 	return nil
 }
 
+// ---------------------------------------------------------------------------
+// Network management backend detection
+//
+// A Linux host can run several network managers at once (for example
+// NetworkManager for desktop links while systemd-resolved is active, or
+// systemd-networkd for some links and NetworkManager for others). Applying a
+// setting to "whatever process is running" is therefore not enough: we must
+// pick the component that actually owns the link. The order below follows the
+// owner of the link, not the resolver that happens to be running.
+// ---------------------------------------------------------------------------
+
+type netBackend int
+
+const (
+	backendUnknown netBackend = iota
+	backendAndroid
+	backendOpenWrt
+	backendNetworkd
+	backendNetworkManager
+	backendResolved
+	backendResolvConf
+)
+
+// detectBackend returns the network management backend that owns iface.
+// When iface is empty (global DNS target) the function skips per-link managers.
+func detectBackend(iface string) netBackend {
+	if isAndroid() {
+		return backendAndroid
+	}
+	if isOpenWrt() && commandExists("uci") {
+		return backendOpenWrt
+	}
+	if iface != "" {
+		if systemdNetworkdActive() && commandExists("networkctl") && networkdNetworkFile(iface) != "" {
+			return backendNetworkd
+		}
+		if networkManagerActive() && commandExists("nmcli") && nmConnectionForIface(iface) != "" {
+			return backendNetworkManager
+		}
+	}
+	if systemctlIsActive("systemd-resolved") == "active" && commandExists("resolvectl") {
+		return backendResolved
+	}
+	return backendResolvConf
+}
+
+// stateFilePath stores the NetworkManager connection that ipconfig changed so
+// that -dhcp only reverts settings this tool actually wrote.
+func stateFilePath(kind, iface string) string {
+	name := strings.NewReplacer("/", "_", " ", "_", ":", "_").Replace(iface)
+	return filepath.Join("/var/lib/ipconfig", kind+"-"+name)
+}
+
+// writeState stores one field per line so values containing spaces (such as a
+// NetworkManager connection name) survive a round trip.
+func writeState(kind, iface string, fields []string) {
+	path := stateFilePath(kind, iface)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return
+	}
+	_ = os.WriteFile(path, []byte(strings.Join(uniq(fields), "\n")+"\n"), 0644)
+}
+
+func readState(kind, iface string) []string {
+	b, err := os.ReadFile(stateFilePath(kind, iface))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func clearState(kind, iface string) {
+	_ = os.Remove(stateFilePath(kind, iface))
+}
+
+func splitDNSByFamily(dns []string) (v4, v6 []string) {
+	for _, d := range dns {
+		ip := net.ParseIP(d)
+		if ip == nil {
+			continue
+		}
+		if ip.To4() != nil {
+			v4 = append(v4, d)
+		} else {
+			v6 = append(v6, d)
+		}
+	}
+	return v4, v6
+}
+
+// ---------------------------------------------------------------------------
+// systemd-networkd persistent overrides
+//
+// resolvectl only changes systemd-resolved's runtime state. On a host where
+// systemd-networkd manages the link, the DHCP client / IPv6 RA client will
+// re-push the DHCP/RA provided DNS (and default route) on the next lease or
+// router advertisement, silently undoing the change. To make -dns / -gw stick
+// we write a drop-in next to the .network file used for the link, disable the
+// DHCP/RA supplied values there, and let networkd apply our static values.
+// ---------------------------------------------------------------------------
+
+const networkdDropInPrefix = "90-ipconfig"
+
+func systemdNetworkdActive() bool {
+	return systemctlIsActive("systemd-networkd") == "active"
+}
+
+// networkdNetworkFile returns the .network file systemd-networkd currently
+// uses for the given interface, or "" when the link is not managed by networkd.
+func networkdNetworkFile(iface string) string {
+	if iface == "" || !commandExists("networkctl") {
+		return ""
+	}
+	out, err := runCmd("networkctl", "--no-pager", "--no-legend", "status", iface)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "Network File:") {
+			v := strings.TrimSpace(strings.TrimPrefix(line, "Network File:"))
+			if v != "" && v != "n/a" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// networkdDropInDir returns the drop-in directory for the .network file that
+// networkd uses for iface. Drop-in files in /etc apply to a main file located
+// in /run or /usr/lib as well, which is exactly what netplan-generated files
+// need.
+func networkdDropInDir(iface string) string {
+	base := networkdNetworkFile(iface)
+	if base == "" {
+		return ""
+	}
+	return filepath.Join("/etc/systemd/network", filepath.Base(base)+".d")
+}
+
+func networkdDropInPath(iface, kind string) string {
+	dir := networkdDropInDir(iface)
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, networkdDropInPrefix+"-"+kind+".conf")
+}
+
+func networkdOverrideExists(iface, kind string) bool {
+	path := networkdDropInPath(iface, kind)
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func writeNetworkdDropIn(iface, kind, content string) error {
+	path := networkdDropInPath(iface, kind)
+	if path == "" {
+		return fmt.Errorf("网卡 %s 不由 systemd-networkd 管理", iface)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(content), 0644)
+}
+
+func networkdDNSDropIn(dns []string) string {
+	var b strings.Builder
+	b.WriteString("# Generated by ipconfig. DHCP/RA must not override these DNS servers.\n")
+	b.WriteString("[Network]\n")
+	// Clear DNS servers inherited from the main .network file first, so the
+	// explicit list below is the only statically configured set.
+	b.WriteString("DNS=\n")
+	for _, d := range dns {
+		b.WriteString("DNS=" + d + "\n")
+	}
+	b.WriteString("\n[DHCPv4]\nUseDNS=false\n")
+	b.WriteString("\n[DHCPv6]\nUseDNS=false\n")
+	b.WriteString("\n[IPv6AcceptRA]\nUseDNS=false\n")
+	return b.String()
+}
+
+func networkdGatewayDropIn(iface, gw string) string {
+	ip := net.ParseIP(gw)
+	isV4 := ip != nil && ip.To4() != nil
+	dest := "0.0.0.0/0"
+	if !isV4 {
+		dest = "::/0"
+	}
+	metric := 0
+	if ifi, err := net.InterfaceByName(iface); err == nil && ifi.Index > 0 {
+		metric = 100 + ifi.Index
+	}
+	var b strings.Builder
+	b.WriteString("# Generated by ipconfig. DHCP/RA must not override this default route.\n")
+	if isV4 {
+		// Only suppress IPv4 routes; leave IPv6 RA/DHCPv6 routing untouched.
+		b.WriteString("[DHCPv4]\nUseRoutes=false\n")
+	} else {
+		// Only suppress the IPv6 RA default gateway; keep prefix routes and
+		// IPv4 DHCP routing untouched.
+		b.WriteString("[IPv6AcceptRA]\nUseGateway=false\n")
+	}
+	b.WriteString("\n[Route]\n")
+	b.WriteString("Destination=" + dest + "\n")
+	b.WriteString("Gateway=" + gw + "\n")
+	b.WriteString("GatewayOnLink=true\n")
+	if metric > 0 {
+		b.WriteString("Metric=" + strconv.Itoa(metric) + "\n")
+	}
+	return b.String()
+}
+
+// persistNetworkdSettings writes persistent DNS/gateway overrides for all
+// interfaces managed by systemd-networkd and asks networkd to apply them.
+// It is best effort: failures are reported as warnings so that the runtime
+// (resolvectl/ip) path can still be attempted.
+func persistNetworkdSettings(ifaces []string, gw string, dns []string) []string {
+	if !systemdNetworkdActive() || !commandExists("networkctl") {
+		return nil
+	}
+	if gw == "" && len(dns) == 0 {
+		return nil
+	}
+	if pidof("dhcpcd") {
+		fmt.Fprintln(os.Stderr, "警告: 检测到 dhcpcd 正在运行，它可能通过 resolvconf 覆盖 DNS；建议先停止该进程（例如 sudo dhcpcd -x <iface>）")
+	}
+	var changed []string
+	for _, iface := range ifaces {
+		if networkdNetworkFile(iface) == "" {
+			continue
+		}
+		wrote := false
+		if len(dns) > 0 {
+			if err := writeNetworkdDropIn(iface, "dns", networkdDNSDropIn(dns)); err != nil {
+				fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的 DNS 持久配置失败: %v\n", iface, err)
+			} else {
+				wrote = true
+			}
+		}
+		if gw != "" {
+			if err := writeNetworkdDropIn(iface, "gw", networkdGatewayDropIn(iface, gw)); err != nil {
+				fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的网关持久配置失败: %v\n", iface, err)
+			} else {
+				wrote = true
+			}
+		}
+		if wrote {
+			changed = append(changed, iface)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	if _, err := runCmd("networkctl", "reload"); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: systemd-networkd reload 失败: %v\n", err)
+		return changed
+	}
+	for _, iface := range changed {
+		if _, err := runCmd("networkctl", "reconfigure", iface); err != nil {
+			fmt.Fprintf(os.Stderr, "警告: 重新配置网卡 %s 失败: %v\n", iface, err)
+		}
+	}
+	return changed
+}
+
+// persistOutcome records which persistent settings ipconfig applied per link.
+type persistOutcome struct {
+	dns bool
+	gw  bool
+}
+
+// persistOverrides writes DNS/gateway settings through the component that owns
+// each link. All persistent work happens before setInterfaceIP(): reactivating
+// a managed link can reset addresses, so the runtime IP must be applied last.
+func persistOverrides(ifaces []string, gw string, dns []string) map[string]persistOutcome {
+	out := map[string]persistOutcome{}
+	if gw == "" && len(dns) == 0 {
+		return out
+	}
+	var networkdIfaces []string
+	for _, iface := range ifaces {
+		switch detectBackend(iface) {
+		case backendNetworkd:
+			networkdIfaces = append(networkdIfaces, iface)
+		case backendNetworkManager:
+			oc, err := persistNetworkManagerSettings(iface, gw, dns)
+			out[iface] = oc
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的 NetworkManager 持久配置失败: %v\n", iface, err)
+			}
+		case backendOpenWrt:
+			oc, err := persistOpenWrtSettings(iface, gw, dns)
+			out[iface] = oc
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的 OpenWrt 持久配置失败: %v\n", iface, err)
+			}
+		}
+	}
+	if len(networkdIfaces) > 0 {
+		for _, iface := range persistNetworkdSettings(networkdIfaces, gw, dns) {
+			out[iface] = persistOutcome{dns: len(dns) > 0, gw: gw != ""}
+		}
+	}
+	return out
+}
+
+// removeOverrides clears persistent settings written by ipconfig so that DHCP
+// supplied values can take over again. It also removes stale systemd-networkd
+// drop-ins even when networkd is not running, which would otherwise come back
+// the next time the service starts.
+func removeOverrides(ifaces []string, sweep bool) []string {
+	var changed []string
+	if removeNetworkdOverrides(ifaces, sweep) {
+		changed = append(changed, "systemd-networkd")
+	}
+	// Reset by recorded state/markers instead of the currently detected
+	// backend: a link may have been reconfigured by DHCP or changed manager
+	// since ipconfig wrote the override.
+	if commandExists("nmcli") {
+		for _, iface := range ifaces {
+			if resetNetworkManagerSettings(iface) {
+				changed = append(changed, "NetworkManager("+iface+")")
+			}
+		}
+	}
+	if isOpenWrt() && commandExists("uci") {
+		for _, iface := range ifaces {
+			if resetOpenWrtSettings(iface) {
+				changed = append(changed, "OpenWrt("+iface+")")
+			}
+		}
+	}
+	return uniq(changed)
+}
+
+// removeNetworkdOverrides deletes the drop-ins written by ipconfig. With
+// sweep=true it removes every 90-ipconfig-*.conf under /etc/systemd/network,
+// which also catches stale files left by a previous interface name.
+func removeNetworkdOverrides(ifaces []string, sweep bool) bool {
+	if !fileExists("/etc/systemd/network") && !commandExists("networkctl") {
+		return false
+	}
+	changed := false
+	dirs := map[string]bool{}
+	remove := func(path string) {
+		if path == "" {
+			return
+		}
+		if err := os.Remove(path); err == nil {
+			changed = true
+			dirs[filepath.Dir(path)] = true
+		} else if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "警告: 删除持久配置 %s 失败: %v\n", path, err)
+		}
+	}
+	for _, iface := range ifaces {
+		for _, kind := range []string{"dns", "gw"} {
+			remove(networkdDropInPath(iface, kind))
+		}
+	}
+	if sweep {
+		matches, _ := filepath.Glob("/etc/systemd/network/*.d/" + networkdDropInPrefix + "-*.conf")
+		for _, p := range matches {
+			remove(p)
+		}
+	} else {
+		// networkctl may not report a Network File while networkd is stopped,
+		// so also match the drop-in directory by interface name.
+		for _, iface := range ifaces {
+			matches, _ := filepath.Glob("/etc/systemd/network/*" + iface + ".network.d/" + networkdDropInPrefix + "-*.conf")
+			for _, p := range matches {
+				remove(p)
+			}
+		}
+	}
+	for d := range dirs {
+		_ = os.Remove(d) // only removes the directory when empty
+	}
+	if changed && systemdNetworkdActive() && commandExists("networkctl") {
+		if _, err := runCmd("networkctl", "reload"); err != nil {
+			fmt.Fprintf(os.Stderr, "警告: systemd-networkd reload 失败: %v\n", err)
+		}
+	}
+	return changed
+}
+
+// persistNetworkManagerSettings writes DNS/gateway into the NetworkManager
+// connection profile, disables DHCP/RA supplied values for those families and
+// reactivates the connection once. The connection name is recorded so -dhcp
+// only resets profiles that this tool modified.
+func persistNetworkManagerSettings(iface, gw string, dns []string) (persistOutcome, error) {
+	con := nmConnectionForIface(iface)
+	if con == "" {
+		return persistOutcome{}, fmt.Errorf("无法确定网卡 %s 对应的 NetworkManager 连接", iface)
+	}
+	var fields []string
+	var errs []string
+	if len(dns) > 0 {
+		v4, v6 := splitDNSByFamily(dns)
+		if len(v4) > 0 {
+			if _, err := runCmd("nmcli", "connection", "modify", con, "ipv4.dns", strings.Join(v4, ","), "ipv4.ignore-auto-dns", "yes"); err != nil {
+				errs = append(errs, fmt.Sprintf("IPv4 DNS: %v", err))
+			} else {
+				fields = append(fields, "dns4")
+			}
+		}
+		if len(v6) > 0 {
+			if _, err := runCmd("nmcli", "connection", "modify", con, "ipv6.dns", strings.Join(v6, ","), "ipv6.ignore-auto-dns", "yes"); err != nil {
+				errs = append(errs, fmt.Sprintf("IPv6 DNS: %v", err))
+			} else {
+				fields = append(fields, "dns6")
+			}
+		}
+	}
+	if gw != "" {
+		ip := net.ParseIP(gw)
+		if ip == nil {
+			return persistOutcome{}, fmt.Errorf("无效的网关地址: %s", gw)
+		}
+		if ip.To4() != nil {
+			if _, err := runCmd("nmcli", "connection", "modify", con, "ipv4.gateway", gw, "ipv4.ignore-auto-routes", "yes"); err != nil {
+				errs = append(errs, fmt.Sprintf("IPv4 网关: %v", err))
+			} else {
+				fields = append(fields, "gw4")
+			}
+		} else {
+			if _, err := runCmd("nmcli", "connection", "modify", con, "ipv6.gateway", gw, "ipv6.ignore-auto-routes", "yes"); err != nil {
+				errs = append(errs, fmt.Sprintf("IPv6 网关: %v", err))
+			} else {
+				fields = append(fields, "gw6")
+			}
+		}
+	}
+	if len(fields) > 0 {
+		mergeNMState(iface, con, fields)
+	}
+	oc := persistOutcome{}
+	for _, f := range fields {
+		switch f {
+		case "dns4", "dns6":
+			oc.dns = true
+		case "gw4", "gw6":
+			oc.gw = true
+		}
+	}
+	if len(errs) > 0 {
+		return oc, fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	if len(fields) == 0 {
+		return oc, nil
+	}
+	if _, err := runCmd("nmcli", "connection", "up", con); err != nil {
+		return oc, fmt.Errorf("重新激活连接 %s 失败: %v", con, err)
+	}
+	return oc, nil
+}
+
+// mergeNMState records the connection and every field ipconfig has changed,
+// preserving fields recorded by earlier runs so -dhcp can revert them all.
+func mergeNMState(iface, con string, fields []string) {
+	seen := map[string]bool{}
+	merged := []string{"con=" + con}
+	for _, f := range append(readState("nm", iface), fields...) {
+		if f == "" || strings.HasPrefix(f, "con=") || seen[f] {
+			continue
+		}
+		seen[f] = true
+		merged = append(merged, f)
+	}
+	writeState("nm", iface, merged)
+}
+
+// resetNetworkManagerSettings switches a profile touched by ipconfig back to
+// DHCP and removes the static DNS/gateway values it installed.
+func resetNetworkManagerSettings(iface string) bool {
+	fields := readState("nm", iface)
+	if len(fields) == 0 {
+		return false
+	}
+	con := ""
+	have := map[string]bool{}
+	for _, f := range fields {
+		if strings.HasPrefix(f, "con=") {
+			con = strings.TrimPrefix(f, "con=")
+			continue
+		}
+		have[f] = true
+	}
+	if con == "" {
+		con = nmConnectionForIface(iface)
+	}
+	if con == "" {
+		clearState("nm", iface)
+		return false
+	}
+	args := []string{"connection", "modify", con, "ipv4.method", "auto", "ipv4.addresses", ""}
+	if have["dns4"] {
+		args = append(args, "ipv4.dns", "", "ipv4.ignore-auto-dns", "no")
+	}
+	if have["gw4"] {
+		args = append(args, "ipv4.gateway", "", "ipv4.ignore-auto-routes", "no")
+	}
+	if have["dns6"] {
+		args = append(args, "ipv6.dns", "", "ipv6.ignore-auto-dns", "no")
+	}
+	if have["gw6"] {
+		args = append(args, "ipv6.gateway", "", "ipv6.ignore-auto-routes", "no")
+	}
+	if _, err := runCmd("nmcli", args...); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: 恢复 NetworkManager 连接 %s 失败: %v\n", con, err)
+		return false
+	}
+	_, _ = runCmd("nmcli", "connection", "up", con)
+	clearState("nm", iface)
+	return true
+}
+
+// persistOpenWrtSettings saves DNS and gateway into UCI. The gateway is stored
+// as an explicit default route and the interface's DHCP default route is
+// suppressed, matching the documented netifd way of overriding a lease.
+func persistOpenWrtSettings(iface, gw string, dns []string) (persistOutcome, error) {
+	sec := findUCINetworkSection(iface)
+	if sec == "" {
+		return persistOutcome{}, fmt.Errorf("无法在 /etc/config/network 中找到与网卡 %s 对应的接口段", iface)
+	}
+	oc := persistOutcome{}
+	if len(dns) > 0 {
+		if err := setDNSOpenWrt(iface, dns); err != nil {
+			return oc, err
+		}
+		oc.dns = true
+	}
+	if gw != "" {
+		if err := setGatewayOpenWrt(iface, gw); err != nil {
+			return oc, err
+		}
+		oc.gw = true
+	}
+	return oc, nil
+}
+
+// resetOpenWrtSettings reverts the UCI changes made by ipconfig for -dhcp,
+// restoring any values that were present before ipconfig wrote its overrides.
+func resetOpenWrtSettings(iface string) bool {
+	sec := findUCINetworkSection(iface)
+	if sec == "" {
+		return false
+	}
+	_, hasDNS := uciGet(sec, "ipconfig_dns")
+	_, hasGW := uciGet(sec, "ipconfig_gw")
+	if !hasDNS && !hasGW {
+		return false
+	}
+	if hasDNS {
+		uciRestoreList(sec, "dns")
+		uciRestore(sec, "peerdns")
+		_, _ = runCmd("uci", "-q", "delete", "network."+sec+".ipconfig_dns")
+	}
+	if hasGW {
+		proto := openWrtInterfaceProto(sec)
+		if proto == "" || proto == "static" || proto == "none" {
+			uciRestore(sec, "gateway")
+			uciRestore(sec, "ip6gw")
+		} else {
+			_, _ = runCmd("uci", "-q", "delete", "network.ipconfig_gw4")
+			_, _ = runCmd("uci", "-q", "delete", "network.ipconfig_gw6")
+			uciRestore(sec, "defaultroute")
+		}
+		_, _ = runCmd("uci", "-q", "delete", "network."+sec+".ipconfig_gw")
+	}
+	if _, err := runCmd("uci", "commit", "network"); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: 提交 OpenWrt 网络配置失败: %v\n", err)
+		return false
+	}
+	_ = reloadOpenWrtNetwork()
+	return true
+}
+
 // dnsApplyTargets returns the interfaces that DNS should be applied to.
 // When the system has no per-interface DNS backend, a single global target
 // ("") is enough because /etc/resolv.conf is shared by all interfaces.
@@ -1393,11 +2008,33 @@ func perInterfaceDNS() bool {
 	return false
 }
 
-func setDNSServers(iface string, dns []string) (string, error) {
+// setDNSServers applies DNS through the component that owns iface. persisted
+// reports whether persistOverrides() already saved the value, in which case
+// the persistent write is skipped to avoid duplicate UCI list entries or a
+// needless NetworkManager reactivation. Runtime state is still refreshed for
+// systemd-resolved so the new resolver takes effect immediately.
+func setDNSServers(iface string, dns []string, persisted bool) (string, error) {
 	if isAndroid() {
 		return "", fmt.Errorf("Android 的 DNS 由系统 netd/系统设置管理，命令行无法可靠修改；请通过系统设置修改 DNS")
 	}
-	if systemctlIsActive("systemd-resolved") == "active" && commandExists("resolvectl") {
+	switch detectBackend(iface) {
+	case backendOpenWrt:
+		if persisted {
+			return "OpenWrt UCI (已持久化到 /etc/config/network)", nil
+		}
+		if err := setDNSOpenWrt(iface, dns); err != nil {
+			return "", err
+		}
+		return "OpenWrt UCI (已保存并重载网络)", nil
+	case backendNetworkManager:
+		if persisted {
+			return "NetworkManager (nmcli，已持久化到连接配置)", nil
+		}
+		if err := setDNSNetworkManager(iface, dns); err != nil {
+			return "", err
+		}
+		return "NetworkManager (nmcli)", nil
+	case backendNetworkd, backendResolved:
 		args := []string{"dns"}
 		if iface != "" {
 			args = append(args, iface)
@@ -1407,24 +2044,16 @@ func setDNSServers(iface string, dns []string) (string, error) {
 			return "", fmt.Errorf("通过 systemd-resolved 设置 DNS 失败: %v", err)
 		}
 		_, _ = runCmd("resolvectl", "flush-caches")
+		if persisted || networkdOverrideExists(iface, "dns") {
+			return "systemd-resolved (resolvectl) + systemd-networkd drop-in（已持久化，DHCP/RA 不再覆盖）", nil
+		}
 		return "systemd-resolved (resolvectl，运行时生效，重启后可能恢复)", nil
-	}
-	if isOpenWrt() && commandExists("uci") {
-		if err := setDNSOpenWrt(iface, dns); err != nil {
+	default:
+		if err := writeResolvConf(dns); err != nil {
 			return "", err
 		}
-		return "OpenWrt UCI (已保存并重载网络)", nil
+		return "/etc/resolv.conf (已备份为 .ipconfig.bak)", nil
 	}
-	if networkManagerActive() && commandExists("nmcli") {
-		if err := setDNSNetworkManager(iface, dns); err != nil {
-			return "", err
-		}
-		return "NetworkManager (nmcli)", nil
-	}
-	if err := writeResolvConf(dns); err != nil {
-		return "", err
-	}
-	return "/etc/resolv.conf (已备份为 .ipconfig.bak)", nil
 }
 
 func isAndroid() bool {
@@ -1449,20 +2078,15 @@ func preflightDNS(iface string) error {
 	if isAndroid() {
 		return fmt.Errorf("Android 的 DNS 由系统 netd/系统设置管理，命令行无法可靠修改；请通过系统设置修改 DNS")
 	}
-	if systemctlIsActive("systemd-resolved") == "active" && commandExists("resolvectl") {
-		return nil
-	}
-	if isOpenWrt() && commandExists("uci") {
+	switch detectBackend(iface) {
+	case backendOpenWrt:
 		if findUCINetworkSection(iface) == "" {
 			return fmt.Errorf("无法在 /etc/config/network 中找到与网卡 %s 对应的接口段；请用 -iface 指定 OpenWrt 接口名（例如 lan 或 wan）", iface)
 		}
-		return nil
-	}
-	if networkManagerActive() && commandExists("nmcli") {
+	case backendNetworkManager:
 		if nmConnectionForIface(iface) == "" {
 			return fmt.Errorf("无法确定网卡 %s 对应的 NetworkManager 连接", iface)
 		}
-		return nil
 	}
 	return nil
 }
@@ -1472,6 +2096,8 @@ func setDNSOpenWrt(iface string, dns []string) error {
 	if sec == "" {
 		return fmt.Errorf("无法在 /etc/config/network 中找到与网卡 %s 对应的接口段；请用 -iface 指定 OpenWrt 接口名（例如 lan 或 wan）", iface)
 	}
+	uciRemember(sec, "peerdns")
+	uciRememberList(sec, "dns")
 	if _, err := runCmd("uci", "set", "network."+sec+".peerdns=0"); err != nil {
 		return fmt.Errorf("设置 OpenWrt peerdns 失败: %v", err)
 	}
@@ -1481,9 +2107,146 @@ func setDNSOpenWrt(iface string, dns []string) error {
 			return fmt.Errorf("设置 OpenWrt DNS 失败: %v", err)
 		}
 	}
+	if _, err := runCmd("uci", "set", "network."+sec+".ipconfig_dns=1"); err != nil {
+		return fmt.Errorf("标记 OpenWrt DNS 覆盖失败: %v", err)
+	}
 	if _, err := runCmd("uci", "commit", "network"); err != nil {
 		return fmt.Errorf("提交 OpenWrt 网络配置失败: %v", err)
 	}
+	return reloadOpenWrtNetwork()
+}
+
+// uciGet returns an option value and whether it is set.
+func uciGet(sec, opt string) (string, bool) {
+	out, err := runCmd("uci", "-q", "get", "network."+sec+"."+opt)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(out), true
+}
+
+// uciRemember saves the previous value of opt once, so -dhcp can restore it.
+// The sentinel __unset__ records that the option did not exist before ipconfig.
+func uciRemember(sec, opt string) {
+	if _, ok := uciGet(sec, "ipconfig_prev_"+opt); ok {
+		return
+	}
+	prev := "__unset__"
+	if v, ok := uciGet(sec, opt); ok {
+		prev = v
+	}
+	_, _ = runCmd("uci", "set", "network."+sec+".ipconfig_prev_"+opt+"="+prev)
+}
+
+// uciRestore returns opt to the value recorded by uciRemember, deleting it when
+// it did not exist before.
+func uciRestore(sec, opt string) {
+	prev, ok := uciGet(sec, "ipconfig_prev_"+opt)
+	if ok {
+		if prev == "__unset__" {
+			_, _ = runCmd("uci", "-q", "delete", "network."+sec+"."+opt)
+		} else {
+			_, _ = runCmd("uci", "set", "network."+sec+"."+opt+"="+prev)
+		}
+	}
+	_, _ = runCmd("uci", "-q", "delete", "network."+sec+".ipconfig_prev_"+opt)
+}
+
+// uciRememberList is uciRemember for list options such as dns, whose values
+// must be restored with add_list rather than set.
+func uciRememberList(sec, opt string) {
+	if _, ok := uciGet(sec, "ipconfig_prev_"+opt); ok {
+		return
+	}
+	prev := "__unset__"
+	if v, ok := uciGet(sec, opt); ok {
+		prev = v
+	}
+	_, _ = runCmd("uci", "set", "network."+sec+".ipconfig_prev_"+opt+"="+prev)
+}
+
+// uciRestoreList restores a list option recorded by uciRememberList.
+func uciRestoreList(sec, opt string) {
+	prev, ok := uciGet(sec, "ipconfig_prev_"+opt)
+	if ok {
+		_, _ = runCmd("uci", "-q", "delete", "network."+sec+"."+opt)
+		if prev != "__unset__" {
+			for _, v := range strings.Fields(prev) {
+				_, _ = runCmd("uci", "add_list", "network."+sec+"."+opt+"="+v)
+			}
+		}
+	}
+	_, _ = runCmd("uci", "-q", "delete", "network."+sec+".ipconfig_prev_"+opt)
+}
+
+func openWrtInterfaceProto(sec string) string {
+	out, err := runCmd("uci", "-q", "get", "network."+sec+".proto")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// setGatewayOpenWrt persists the default gateway in UCI. A static interface
+// simply gets its gateway option replaced; a DHCP interface would otherwise
+// reinstall the leased default route, so defaultroute is disabled and an
+// explicit route/route6 section is added instead.
+func setGatewayOpenWrt(iface, gw string) error {
+	sec := findUCINetworkSection(iface)
+	if sec == "" {
+		return fmt.Errorf("无法在 /etc/config/network 中找到与网卡 %s 对应的接口段；请用 -iface 指定 OpenWrt 接口名（例如 lan 或 wan）", iface)
+	}
+	ip := net.ParseIP(gw)
+	if ip == nil {
+		return fmt.Errorf("无效的网关地址: %s", gw)
+	}
+	v4 := ip.To4() != nil
+	proto := openWrtInterfaceProto(sec)
+	if proto == "" || proto == "static" || proto == "none" {
+		opt := "gateway"
+		if !v4 {
+			opt = "ip6gw"
+		}
+		uciRemember(sec, opt)
+		if _, err := runCmd("uci", "set", "network."+sec+"."+opt+"="+gw); err != nil {
+			return fmt.Errorf("设置 OpenWrt 网关失败: %v", err)
+		}
+	} else {
+		uciRemember(sec, "defaultroute")
+		if _, err := runCmd("uci", "set", "network."+sec+".defaultroute=0"); err != nil {
+			return fmt.Errorf("设置 OpenWrt defaultroute 失败: %v", err)
+		}
+		name := "ipconfig_gw4"
+		typ := "route"
+		target := "0.0.0.0/0"
+		if !v4 {
+			name = "ipconfig_gw6"
+			typ = "route6"
+			target = "::/0"
+		}
+		steps := [][]string{
+			{"set", "network." + name + "=" + typ},
+			{"set", "network." + name + ".interface=" + sec},
+			{"set", "network." + name + ".target=" + target},
+			{"set", "network." + name + ".gateway=" + gw},
+			{"set", "network." + name + ".metric=100"},
+		}
+		for _, step := range steps {
+			if _, err := runCmd("uci", step...); err != nil {
+				return fmt.Errorf("设置 OpenWrt 默认路由失败: %v", err)
+			}
+		}
+	}
+	if _, err := runCmd("uci", "set", "network."+sec+".ipconfig_gw=1"); err != nil {
+		return fmt.Errorf("标记 OpenWrt 网关覆盖失败: %v", err)
+	}
+	if _, err := runCmd("uci", "commit", "network"); err != nil {
+		return fmt.Errorf("提交 OpenWrt 网络配置失败: %v", err)
+	}
+	return reloadOpenWrtNetwork()
+}
+
+func reloadOpenWrtNetwork() error {
 	if fileExists("/etc/init.d/network") {
 		if _, err := runCmd("/etc/init.d/network", "reload"); err != nil {
 			return fmt.Errorf("重载 OpenWrt 网络失败: %v", err)
@@ -1496,6 +2259,18 @@ func setDNSOpenWrt(iface string, dns []string) error {
 }
 
 func applyDHCP(iface string) error {
+	// If systemd-networkd already manages this link, let it perform DHCP.
+	// Starting a second client (dhcpcd/dhclient) would fight over DNS/routes
+	// and, in dhcpcd's case, leave a daemon running after ipconfig exits.
+	if systemdNetworkdActive() && commandExists("networkctl") && networkdNetworkFile(iface) != "" {
+		if _, err := runCmd("networkctl", "reconfigure", iface); err != nil {
+			return fmt.Errorf("通过 systemd-networkd 重新获取 DHCP 失败: %v", err)
+		}
+		if waitForIPv4(iface, 15*time.Second) {
+			return nil
+		}
+		return fmt.Errorf("systemd-networkd 重新配置后未在超时时间内获得 IPv4 地址")
+	}
 	// Try common DHCP clients.
 	if isOpenWrt() && commandExists("udhcpc") {
 		// BusyBox udhcpc
@@ -1506,15 +2281,26 @@ func applyDHCP(iface string) error {
 	}
 	if commandExists("dhclient") {
 		_, _ = runCmd("ip", "addr", "flush", "dev", iface, "scope", "global")
-		_, err := runCmd("dhclient", "-v", iface)
+		// -1 makes dhclient attempt exactly once and exit instead of
+		// leaving a background daemon behind.
+		_, err := runCmd("dhclient", "-1", "-v", iface)
 		if err == nil {
 			return nil
 		}
 	}
 	if commandExists("dhcpcd") {
-		_, err := runCmd("dhcpcd", "-n", iface)
-		if err == nil {
-			return nil
+		if pidof("dhcpcd") {
+			// A daemon already exists; just ask it to rebind.
+			if _, err := runCmd("dhcpcd", "-n", iface); err == nil {
+				return nil
+			}
+		} else {
+			// Start dhcpcd, wait for a lease, then stop it without releasing
+			// the lease or removing the configuration it applied.
+			if _, err := runCmd("dhcpcd", "-p", "-w", "-t", "15", iface); err == nil {
+				_, _ = runCmd("dhcpcd", "-x", iface)
+				return nil
+			}
 		}
 	}
 	if commandExists("udhcpc") {
@@ -1546,6 +2332,37 @@ func applyDHCPWithFallback(iface string) error {
 		return fmt.Errorf("DHCP 获取失败，且无可用的回退信息: %v", err)
 	}
 	return nil
+}
+
+func waitForIPv4(iface string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if ifaceHasIPv4(iface) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func ifaceHasIPv4(iface string) bool {
+	obj, err := net.InterfaceByName(iface)
+	if err != nil {
+		return false
+	}
+	addrs, err := obj.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		ip, _, err := net.ParseCIDR(a.String())
+		if err == nil && ip.To4() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func currentGlobalCIDRs(iface string, v4 bool) []string {
