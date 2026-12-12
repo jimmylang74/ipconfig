@@ -145,7 +145,9 @@ IPv6 特殊处理：
 - 未指定 `-iface` 时：
   - `-ip` 使用默认路由所在网卡（因为 IP 必须落到单个网卡）
   - `-dhcp` 使用默认路由所在网卡
-  - `-gw`、`-dns` 应用到所有可用网卡（UP、非 loopback、非明显虚拟网卡、且至少有一个地址），不再只作用于自动探测到的第一个/默认路由网卡
+  - `-gw` 是系统级默认路由，只能有一个生效所有者：优先选择与网关同网段的网卡（最长前缀匹配），否则使用默认路由网卡；随后清除其他可用网卡的默认路由，并抑制它们的 DHCP/RA 默认路由
+  - `-dns` 应用到所有可用网卡（UP、非 loopback、非明显虚拟网卡、且至少有一个地址）
+  - 如果 `-ip` 与 `-gw` 同时指定但未指定 `-iface`，二者使用同一块网卡，避免 IP 与网关落到不同链路
 
 ### 4.2 执行流程
 
@@ -159,15 +161,16 @@ applySetConfig()
   ├─ 2. 确定目标网卡：
   │     - 指定 -iface 时使用该网卡
   │     - 未指定时，IP/DHCP 使用默认路由网卡
-  │     - 未指定时，网关/DNS 使用所有可用网卡
+  │     - 未指定时，网关选择与网关同网段的网卡（否则默认路由网卡），DNS 使用所有可用网卡
   ├─ 3. 校验网卡存在、IP/网关格式
   ├─ 4. 预检查 DNS 设置能力（避免部分修改）
-  ├─ 5. 持久化：按网卡的实际管理者（networkd/NetworkManager/OpenWrt）写入
+  ├─ 5. 迁移旧版 ipconfig 生成的 netplan 覆盖（如存在，保留备份）
+  ├─ 6. 持久化：按网卡的实际管理者（networkd/NetworkManager/OpenWrt）写入
   │        DNS/网关覆盖并重载（-dhcp 时先移除这些覆盖；必须在设置 IP 之前完成）
-  ├─ 6. 设置 IP     （如指定）
-  ├─ 7. 设置网关   （如指定，逐个目标网卡；同时应用运行时 ip route）
-  ├─ 8. 设置 DNS    （如指定，逐个目标网卡；同时应用运行时 resolvectl）
-  └─ 9. 输出每项结果和 DNS 生效方式
+  ├─ 7. 设置 IP     （如指定）
+  ├─ 8. 设置网关   （如指定，只落到选定网卡；未指定 -iface 时清理其他默认路由）
+  ├─ 9. 设置 DNS    （如指定，逐个目标网卡；同时应用运行时 resolvectl）
+  └─ 10. 输出每项结果和 DNS 生效方式
 ```
 
 ### 4.3 权限模型
@@ -208,13 +211,15 @@ applySetConfig()
 根据网关地址族执行：
 
 ```bash
-ip route replace default via <gw> dev <iface>
-ip -6 route replace default via <gw> dev <iface>
+ip route replace default via <gw> dev <iface> onlink
+ip -6 route replace default via <gw> dev <iface> onlink
 ```
 
 - IPv4/IPv6 自动判断
-- 未指定 `-iface` 时会对所有可用网卡逐个执行默认路由设置；若没有可用网卡则退化为不指定 `dev`，由系统选择
-- 如果无法确定网卡，IPv4 允许多数情况下由系统选择；IPv6 链路本地网关通常需要显式 `-iface`
+- `-gw` 未指定 `-iface` 时只作用于一块选定网卡：先按“网关所在网段的最长前缀匹配”选择，找不到时退回默认路由网卡
+- 覆盖网卡原有默认路由后再添加新路由，避免 DHCP/旧静态路由与新网关并存；未指定 `-iface` 时同时清理其他可用网卡的默认路由
+- `onlink` 允许在链路地址/路由尚未完全恢复（例如 manager 正在 reconfigure）时安装默认路由
+- 如果无法确定网卡，返回错误并提示使用 `-iface`；IPv6 链路本地网关通常需要显式 `-iface`
 
 当网卡由 **systemd-networkd** 管理时，除运行时 `ip route` 外还会写入持久 drop-in `90-ipconfig-gw.conf`：
 
@@ -227,7 +232,6 @@ ip -6 route replace default via <gw> dev <iface>
   Destination=0.0.0.0/0
   Gateway=<gw>
   GatewayOnLink=true
-  Metric=<100+ifindex>
   ```
 - IPv6 网关：关闭 RA 下发默认网关（保留 RA 前缀路由），并添加默认路由
   ```ini
@@ -238,10 +242,11 @@ ip -6 route replace default via <gw> dev <iface>
   Destination=::/0
   Gateway=<gw>
   GatewayOnLink=true
-  Metric=<100+ifindex>
   ```
+- 不写 `Metric=`，使用内核默认优先级（0），避免像旧实现那样使用 `100+ifindex` 被已有静态默认路由（如 netplan 的 metric 100）压过
+- 其他参与主机默认路由的 networkd 网卡写入 `90-ipconfig-noroute.conf`（仅 `UseRoutes=false` / `UseGateway=false`），保证设置后的网关是唯一生效默认网关
 
-随后 `networkctl reload` + `networkctl reconfigure <iface>`，避免 DHCP 续租或 RA 把默认路由改回 DHCP 下发的网关。持久化步骤在设置 IP 之前执行，防止 `reconfigure` 把刚设置的 IP 覆盖掉。
+随后 `networkctl reload` + `networkctl reconfigure <iface>`，并轮询 `networkctl status` 等待 networkd 完成配置后再调整运行时路由，避免异步重配与 `ip route` 互相覆盖。持久化步骤在设置 IP 之前执行，防止 `reconfigure` 把刚设置的 IP 覆盖掉。
 
 当网卡由 **NetworkManager** 管理时，使用连接配置持久化网关：
 
@@ -266,6 +271,10 @@ nmcli connection up <con>
   ```
 
   修改前的 `gateway`/`ip6gw`/`defaultroute` 会记录在 `ipconfig_prev_*` 选项中，`-dhcp` 时恢复。
+
+当主机级默认网关移动到另一块网卡时，旧网卡上由 ipconfig 写入的 NetworkManager 网关字段或 OpenWrt `ipconfig_gw` 覆盖也会被撤回（DNS 覆盖保留），避免旧网卡继续持有静态默认路由。
+
+早期原型生成的 `/etc/netplan/99-lan-gateway.yaml` 会在设置/`-dhcp` 时按内容特征识别并移除，备份为 `.ipconfig.bak`，然后执行 `netplan generate` 刷新 `/run/systemd/network`。
 
 ### 4.6 设置 DNS
 
@@ -393,5 +402,5 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ipconfig-linux-arm64 .
 - **OpenWrt**：UCI 接口段与 Linux 网卡名通过 `device` / `ifname` 匹配；特殊 DSA/PPPoE 配置可能需要显式 `-iface`。DHCP 接口的网关覆盖通过关闭 `defaultroute` 并新增默认路由实现，若用户同时有自定义路由策略需自行调整 `metric`
 - **残留 DHCP 客户端**：如果系统上已有其他 DHCP 客户端（例如之前手动启动的 `dhcpcd`）在运行，它仍可能通过 `resolvconf` 覆盖 DNS；`ipconfig` 不会再主动留下这类后台进程
 - **DHCP 判断**：依赖租约文件可读性；非 root 时部分 NetworkManager 租约可能不可读，此时会回退到 `nmcli` 或显示 `unknown`
-- **多条默认路由**：报告会列出多条；DHCP 匹配按网卡分别进行，同一网卡只取第一条默认网关
+- **多条默认路由**：ipconfig 设置主机级网关时会清理自己和其他可用网卡的默认路由，并抑制 networkd 网卡的 DHCP/RA 默认路由；但 VPN、策略路由或用户自行配置的静态路由仍可能同时存在，报告会如实列出。DHCP 匹配按网卡分别进行，同一网卡只取第一条默认网关
 - **IPv6 DNS 来源**：RA 与 DHCPv6 提供的 DNS 在部分系统上无法区分，因此标记为未知来源

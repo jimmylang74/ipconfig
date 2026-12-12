@@ -95,14 +95,14 @@ ipconfig
 - `-ip`、`-gw`、`-dns` 参数顺序无关；至少要指定 `-ip`、`-gw`、`-dns` 或 `-dhcp` 中的一项
 - `-dhcp` 不能与 `-ip`、`-gw`、`-dns` 同时使用
 - `-iface` 和 `-flush` 是可选修饰项，不能单独使用
-- 未指定 `-iface` 时，`-ip` 使用默认路由网卡；`-gw` / `-dns` / `-dhcp` 会应用到所有可用网卡，而不是只作用于第一块网卡
+- 未指定 `-iface` 时，`-ip` 使用默认路由网卡；`-gw` 会自动选择与网关同网段的网卡，并移除其他网卡的默认路由（默认网关是系统级路由，只能有一个生效所有者）；`-dns` / `-dhcp` 会应用到所有可用网卡，而不是只作用于第一块网卡
 - 支持简写 `-gw -dns <同一个IP>`，同时将网关和 DNS 设为同一个地址
 
 ```bash
 # 只设置 IP（不带前缀时沿用该网卡当前前缀；无法推断则 IPv4 用 /24、IPv6 用 /64）
 sudo ipconfig -ip 192.168.10.50/24
 
-# 只设置网关（未指定 -iface 时应用到所有可用网卡）
+# 只设置网关（未指定 -iface 时自动选择与网关同网段的网卡，并清理其他默认路由）
 sudo ipconfig -gw 192.168.10.1
 
 # 只设置 DNS（多个用逗号或空格分隔；未指定 -iface 时应用到所有可用网卡）
@@ -134,21 +134,23 @@ sudo ipconfig -iface eth0 -dhcp
 | 选项 | 说明 |
 | --- | --- |
 | `-ip` | 设置 IP 地址，可带前缀 |
-| `-gw` | 设置默认网关（IPv4 / IPv6） |
-| `-dns` | 设置 DNS，多个用逗号或空格分隔 |
+| `-gw` | 设置默认网关（IPv4 / IPv6）；未指定 `-iface` 时自动选择与网关同网段的网卡，并确保只有一个生效默认路由 |
+| `-dns` | 设置 DNS，多个用逗号或空格分隔；未指定 `-iface` 时应用到所有可用网卡 |
 | `-dhcp` | 通过 DHCP 获取 IP、网关和 DNS；DHCP 失败时回退到设置前的值；未指定 `-iface` 时对所有可用网卡分别执行 |
-| `-iface` | 指定网卡；未指定时 `-ip` 使用默认路由网卡，`-gw`/`-dns`/`-dhcp` 应用于所有可用网卡 |
+| `-iface` | 指定网卡；未指定时 `-ip`/`-gw` 使用默认路由网卡或网关所在网卡，`-dns`/`-dhcp` 应用于所有可用网卡 |
 | `-flush` | 设置 IP 前清空该网卡同族全局地址（谨慎，可能中断连接） |
 
 设置时的 DNS / 网关生效方式（按“谁实际管理该网卡”选择后端，而不是只看哪个解析器在运行）：
 
 - **systemd-networkd（含 systemd-resolved）**：会写入对应 `.network` 文件的 drop-in：
   - DNS：`90-ipconfig-dns.conf`，设置 `[Network] DNS=...` 并关闭 DHCPv4 / DHCPv6 / IPv6 RA 下发的 DNS（`UseDNS=false`）
-  - 网关：`90-ipconfig-gw.conf`，关闭 DHCP/RA 下发的默认路由，并添加静态 `[Route]`
+  - 网关：`90-ipconfig-gw.conf`，关闭 DHCP/RA 下发的默认路由，并添加静态 `[Route]`（不写 `Metric=`，使用内核默认优先级，避免被旧静态路由压过）
+  - 非网关网卡：`90-ipconfig-noroute.conf`，仅关闭这些网卡 DHCP/RA 下发的默认路由，确保设置后的网关是唯一生效默认网关
 
-  随后执行 `networkctl reload` + `networkctl reconfigure <iface>` 立即生效。配置可持久化，DHCP/RA 不会再在几秒后把 DNS 或网关改回去。
+  随后执行 `networkctl reload` + `networkctl reconfigure <iface>`，并等待 networkd 完成配置后再调整运行时路由，避免异步重配与 `ip route` 互相覆盖。配置可持久化，DHCP/RA 不会再在几秒后把 DNS 或网关改回去。
 
   > 注意：`-gw` 会关闭 DHCPv4 下发的路由（包括 classless static routes）并改用设置的默认网关；`networkctl reconfigure` 也可能让之前仅通过运行时设置的 IP 失效，建议把 `-ip` 与 `-dns`/`-gw` 放在同一次命令中执行。
+  > 早期版本可能生成过 `/etc/netplan/99-lan-gateway.yaml`。新版本在设置或 `-dhcp` 时会识别该文件的特征，自动移除并保留备份 `/etc/netplan/99-lan-gateway.yaml.ipconfig.bak`，避免旧静态网关与 DNS 一直重复出现。
 - **NetworkManager（即使 systemd-resolved 同时存在）**：优先通过 `nmcli` 修改连接配置并重新激活：
   - DNS：`ipv4.dns` / `ipv6.dns`，并设置 `ignore-auto-dns yes`
   - 网关：`ipv4.gateway` / `ipv6.gateway`，并设置 `ignore-auto-routes yes`

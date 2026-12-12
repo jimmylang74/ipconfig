@@ -666,7 +666,9 @@ func detectUpstreamDNS(rc resolvConf) []dnsSource {
 
 	if commandExists("resolvectl") && systemctlIsActive("systemd-resolved") == "active" {
 		out = append(out, parseResolvectlStatus()...)
-		out = append(out, parseResolvectlDns()...)
+		if len(out) == 0 {
+			out = append(out, parseResolvectlDns()...)
+		}
 	}
 	if len(out) > 0 {
 		return uniqDNS(out)
@@ -756,7 +758,12 @@ func parseResolvectlStatus() []dnsSource {
 	if err != nil {
 		return nil
 	}
-	var out []dnsSource
+	type linkDNS struct {
+		current string
+		servers []string
+	}
+	byLink := map[string]*linkDNS{}
+	var order []string
 	var currentLink string
 	sc := bufio.NewScanner(strings.NewReader(outText))
 	reLink := regexp.MustCompile(`^Link\s+\d+\s+\(([^)]+)\)`)
@@ -765,28 +772,45 @@ func parseResolvectlStatus() []dnsSource {
 		trim := strings.TrimSpace(line)
 		if m := reLink.FindStringSubmatch(trim); m != nil {
 			currentLink = m[1]
+			if _, ok := byLink[currentLink]; !ok {
+				byLink[currentLink] = &linkDNS{}
+				order = append(order, currentLink)
+			}
 			continue
 		}
 		if strings.HasPrefix(trim, "Current DNS Server:") {
 			val := strings.TrimSpace(strings.TrimPrefix(trim, "Current DNS Server:"))
 			if val != "" {
-				label := "resolvectl (current)"
-				if currentLink != "" {
-					label = fmt.Sprintf("resolvectl current [%s]", currentLink)
+				if _, ok := byLink[currentLink]; !ok {
+					byLink[currentLink] = &linkDNS{}
+					order = append(order, currentLink)
 				}
-				out = append(out, dnsSource{source: label, value: val})
+				byLink[currentLink].current = val
 			}
 		} else if strings.HasPrefix(trim, "DNS Servers:") {
 			val := strings.TrimSpace(strings.TrimPrefix(trim, "DNS Servers:"))
 			if val != "" {
-				label := "resolvectl"
-				if currentLink != "" {
-					label = fmt.Sprintf("resolvectl [%s]", currentLink)
+				if _, ok := byLink[currentLink]; !ok {
+					byLink[currentLink] = &linkDNS{}
+					order = append(order, currentLink)
 				}
-				for _, f := range strings.Fields(val) {
-					out = append(out, dnsSource{source: label, value: f})
-				}
+				byLink[currentLink].servers = append(byLink[currentLink].servers, strings.Fields(val)...)
 			}
+		}
+	}
+	var out []dnsSource
+	for _, link := range order {
+		info := byLink[link]
+		values := info.servers
+		if len(values) == 0 && info.current != "" {
+			values = []string{info.current}
+		}
+		label := "resolvectl"
+		if link != "" {
+			label = fmt.Sprintf("resolvectl [%s]", link)
+		}
+		for _, v := range uniq(values) {
+			out = append(out, dnsSource{source: label, value: v})
 		}
 	}
 	return out
@@ -883,9 +907,9 @@ func parseSetArgs() (setConfig, bool, error) {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { printUsage(fs.Name()) }
 	fs.StringVar(&cfg.ip, "ip", "", "set IP address (optionally with prefix, e.g. 192.168.1.10/24)")
-	fs.StringVar(&cfg.gw, "gw", "", "set default gateway (applies to all usable interfaces when -iface is omitted)")
+	fs.StringVar(&cfg.gw, "gw", "", "set default gateway (selects the interface connected to the gateway when -iface is omitted)")
 	fs.StringVar(&dnsRaw, "dns", "", "set DNS servers, separated by comma (applies to all usable interfaces when -iface is omitted)")
-	fs.StringVar(&cfg.iface, "iface", "", "interface to configure (default: -ip uses the default-route interface; -gw/-dns/-dhcp use all usable interfaces when omitted)")
+	fs.StringVar(&cfg.iface, "iface", "", "interface to configure (default: -ip/-gw use the detected/default-route interface; -dns/-dhcp use all usable interfaces)")
 	fs.BoolVar(&cfg.flush, "flush", false, "flush existing global addresses of the same family before setting IP")
 	fs.BoolVar(&cfg.dhcp, "dhcp", false, "obtain IP, gateway and DNS via DHCP (fallback to previous values if DHCP fails)")
 
@@ -972,13 +996,14 @@ func printUsage(name string) {
         不带前缀时会沿用该网卡当前同族地址的前缀；无法推断时 IPv4 用 /24、IPv6 用 /64。
   -gw string
         设置默认网关，例如 192.168.1.1（支持 IPv4 / IPv6）。
-        未指定 -iface 时会应用到所有可用网卡。
+        未指定 -iface 时，自动选择与网关同网段的网卡，并把其他网卡的默认路由移除，
+        确保系统中只有一个生效的默认网关。
   -dns string
         设置 DNS，多个用逗号或空格分隔，例如 8.8.8.8,1.1.1.1。
         未指定 -iface 时会应用到所有可用网卡。
   -iface string
-        指定网卡（例如 eth0）。未指定时 -ip 使用默认路由网卡，
-        而 -gw/-dns/-dhcp 应用到所有可用网卡。
+        指定网卡（例如 eth0）。未指定时 -ip/-gw 使用默认路由网卡，
+        而 -dns/-dhcp 应用到所有可用网卡。
   -flush
         设置 IP 前先清空该网卡上同族的全局地址（谨慎使用，可能中断当前连接）。
   -dhcp
@@ -1044,15 +1069,37 @@ func applySetConfig(cfg setConfig) error {
 		}
 	}
 
-	// Without -iface, gateway/DNS/DHCP apply to every usable interface
-	// instead of only the auto-detected default-route interface.
+	// Without -iface, DNS/DHCP still apply to every usable interface. A
+	// default gateway, however, is a host-wide route: it must have exactly one
+	// owner, otherwise multiple NICs on the same subnet fight over "default".
+	var allIfaces []string
+	if !explicitIface && (cfg.gw != "" || len(cfg.dns) > 0 || cfg.dhcp) {
+		allIfaces = configurableInterfaces()
+		if len(allIfaces) == 0 {
+			return fmt.Errorf("未找到可配置的网卡，请用 -iface 指定网卡（例如 -iface eth0）")
+		}
+	}
 	var targetIfaces []string
 	if explicitIface {
 		targetIfaces = []string{iface}
-	} else if cfg.gw != "" || len(cfg.dns) > 0 || cfg.dhcp {
-		targetIfaces = configurableInterfaces()
-		if len(targetIfaces) == 0 {
-			return fmt.Errorf("未找到可配置的网卡，请用 -iface 指定网卡（例如 -iface eth0）")
+	} else {
+		targetIfaces = allIfaces
+	}
+
+	var gwIfaces []string
+	if cfg.gw != "" {
+		switch {
+		case explicitIface:
+			gwIfaces = []string{iface}
+		case cfg.ip != "" && iface != "":
+			// -ip and -gw were given together; keep them on the same link.
+			gwIfaces = []string{iface}
+		default:
+			selected := selectGatewayInterface(cfg.gw, allIfaces, defaultRouteInterface())
+			if selected == "" {
+				return fmt.Errorf("无法确定网关 %s 应使用的网卡，请用 -iface 指定网卡（例如 -iface eth0）", cfg.gw)
+			}
+			gwIfaces = []string{selected}
 		}
 	}
 
@@ -1079,6 +1126,16 @@ func applySetConfig(cfg setConfig) error {
 		}
 	}
 
+	// Old ipconfig prototypes wrote /etc/netplan/99-lan-gateway.yaml. That
+	// file keeps re-adding a static default route and DNS on every netplan
+	// run, which is exactly what makes later overrides look duplicated. Migrate
+	// it once, keeping a backup, before writing the current format.
+	if cfg.gw != "" || len(cfg.dns) > 0 || cfg.dhcp {
+		if removed, backup := migrateLegacyNetplanOverride(); removed {
+			fmt.Printf("已迁移旧版配置    : 移除 %s（备份: %s）\n", legacyNetplanOverride, backup)
+		}
+	}
+
 	// Persist DNS/gateway overrides through the manager that owns each link
 	// before touching runtime state. Reactivating a managed link can reset
 	// addresses, so this must happen before setInterfaceIP().
@@ -1088,7 +1145,7 @@ func applySetConfig(cfg setConfig) error {
 			fmt.Printf("已移除持久覆盖    : %s\n", strings.Join(removed, ", "))
 		}
 	} else if cfg.gw != "" || len(cfg.dns) > 0 {
-		persisted = persistOverrides(targetIfaces, cfg.gw, cfg.dns)
+		persisted = persistOverrides(gwIfaces, targetIfaces, cfg.gw, cfg.dns, !explicitIface)
 		var names []string
 		for name, oc := range persisted {
 			what := "DNS+网关"
@@ -1113,14 +1170,20 @@ func applySetConfig(cfg setConfig) error {
 	}
 
 	if cfg.gw != "" {
-		for _, t := range targetIfaces {
-			if err := setDefaultGateway(t, cfg.gw); err != nil {
+		var clearIfaces []string
+		if !explicitIface {
+			// A host-wide gateway change replaces every default route on the
+			// usable links, so the requested gateway is the only effective one.
+			clearIfaces = allIfaces
+		}
+		for _, t := range gwIfaces {
+			if err := setDefaultGateway(t, cfg.gw, clearIfaces); err != nil {
 				return err
 			}
 		}
 		fmt.Printf("已设置默认网关    : %s\n", cfg.gw)
-		if targetIfaces[0] != "" {
-			fmt.Printf("  应用到网卡      : %s\n", strings.Join(targetIfaces, ", "))
+		if len(gwIfaces) > 0 && gwIfaces[0] != "" {
+			fmt.Printf("  应用到网卡      : %s\n", strings.Join(gwIfaces, ", "))
 		}
 	}
 
@@ -1345,7 +1408,27 @@ func setInterfaceIP(iface, cidr string, flush bool) error {
 	return nil
 }
 
-func setDefaultGateway(iface, gw string) error {
+// clearDefaultRoutes deletes every default route for the given family on each
+// listed interface (IPv4/IPv6 share one default-route table per family).
+func clearDefaultRoutes(family string, ifaces []string) {
+	for _, iface := range ifaces {
+		if iface == "" {
+			continue
+		}
+		for i := 0; i < 16; i++ {
+			if _, err := runCmd("ip", family, "route", "del", "default", "dev", iface); err != nil {
+				break
+			}
+		}
+	}
+}
+
+// setDefaultGateway installs gw as the default route on iface. clearIfaces is
+// non-nil for a host-wide gateway change (no -iface): in that case every
+// default route on those interfaces is removed first so only one effective
+// default remains. onlink lets the route be installed even while the link is
+// being reconfigured by a network manager.
+func setDefaultGateway(iface, gw string, clearIfaces []string) error {
 	if !commandExists("ip") {
 		return fmt.Errorf("未找到 ip 命令，无法设置网关")
 	}
@@ -1358,19 +1441,12 @@ func setDefaultGateway(iface, gw string) error {
 		family = "-6"
 	}
 
-	// Remove existing default routes for this interface/family before adding
-	// the new one. This avoids stale routes (e.g. DHCP defaults with a
-	// different metric) lingering alongside the configured gateway.
-	if iface != "" {
-		for i := 0; i < 10; i++ {
-			if _, err := runCmd("ip", family, "route", "del", "default", "dev", iface); err != nil {
-				break
-			}
-		}
+	if clearIfaces != nil {
+		clearDefaultRoutes(family, clearIfaces)
+	} else if iface != "" {
+		clearDefaultRoutes(family, []string{iface})
 	} else {
-		// Global (no iface): clear existing defaults for this family so we
-		// don't leave conflicting routes behind.
-		for i := 0; i < 10; i++ {
+		for i := 0; i < 16; i++ {
 			if _, err := runCmd("ip", family, "route", "del", "default"); err != nil {
 				break
 			}
@@ -1380,17 +1456,90 @@ func setDefaultGateway(iface, gw string) error {
 	args := []string{family, "route", "replace", "default", "via", gw}
 	if iface != "" {
 		args = append(args, "dev", iface)
-		// Give each interface a stable metric so multiple per-interface
-		// default routes can coexist (replace without metric may overwrite
-		// another interface's default route).
-		if ifi, err := net.InterfaceByName(iface); err == nil && ifi.Index > 0 {
-			args = append(args, "metric", strconv.Itoa(100+ifi.Index))
-		}
 	}
+	args = append(args, "onlink")
 	if _, err := runCmd("ip", args...); err != nil {
 		return fmt.Errorf("设置默认网关失败: %v", err)
 	}
 	return nil
+}
+
+// ifaceHasFamily reports whether name has an address of the requested family.
+func ifaceHasFamily(name string, v4 bool) bool {
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
+		return false
+	}
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		if (ip.To4() != nil) == v4 {
+			return true
+		}
+	}
+	return false
+}
+
+// selectGatewayInterface picks the single interface that should own gw when
+// -iface was omitted. It prefers the most specific subnet match (an interface
+// directly connected to the gateway), then the current default-route interface,
+// then the first interface with an address of the same family.
+func selectGatewayInterface(gw string, candidates []string, preferred string) string {
+	ip := net.ParseIP(gw)
+	if ip == nil {
+		return ""
+	}
+	isV4 := ip.To4() != nil
+	best := ""
+	bestBits := -1
+	for _, name := range candidates {
+		ifi, err := net.InterfaceByName(name)
+		if err != nil {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok || ipnet.IP == nil {
+				continue
+			}
+			if (ipnet.IP.To4() != nil) != isV4 || !ipnet.Contains(ip) {
+				continue
+			}
+			ones, _ := ipnet.Mask.Size()
+			if ones > bestBits || (ones == bestBits && name == preferred) {
+				best = name
+				bestBits = ones
+			}
+		}
+	}
+	if best != "" {
+		return best
+	}
+	if preferred != "" && ifaceHasFamily(preferred, isV4) {
+		return preferred
+	}
+	for _, name := range candidates {
+		if ifaceHasFamily(name, isV4) {
+			return name
+		}
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -1489,6 +1638,54 @@ func splitDNSByFamily(dns []string) (v4, v6 []string) {
 	return v4, v6
 }
 
+// legacyNetplanOverride is the file written by early ipconfig prototypes. It
+// duplicates gateway/DNS in netplan, so it must be migrated away from before
+// the systemd-networkd drop-in path can produce a single clean default route.
+const legacyNetplanOverride = "/etc/netplan/99-lan-gateway.yaml"
+
+// migrateLegacyNetplanOverride removes the known legacy file only when its
+// content matches the old ipconfig signature. The original file is kept as a
+// backup so nothing is lost if the heuristic is ever wrong.
+func migrateLegacyNetplanOverride() (bool, string) {
+	b, err := os.ReadFile(legacyNetplanOverride)
+	if err != nil {
+		return false, ""
+	}
+	content := string(b)
+	for _, marker := range []string{
+		"dhcp4-overrides:",
+		"use-routes: false",
+		"use-dns: false",
+		"routes:",
+		"nameservers:",
+	} {
+		if !strings.Contains(content, marker) {
+			return false, ""
+		}
+	}
+	backup := legacyNetplanOverride + ".ipconfig.bak"
+	if _, err := os.Stat(backup); err != nil {
+		if err := os.WriteFile(backup, b, 0600); err != nil {
+			fmt.Fprintf(os.Stderr, "警告: 备份旧版 netplan 配置失败: %v\n", err)
+			return false, backup
+		}
+	}
+	if err := os.Remove(legacyNetplanOverride); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: 移除旧版 netplan 配置失败: %v\n", err)
+		return false, backup
+	}
+	if commandExists("netplan") {
+		if _, err := runCmd("netplan", "generate"); err != nil {
+			// Put the file back so a failed migration never leaves the host
+			// with less configuration than before.
+			_ = os.WriteFile(legacyNetplanOverride, b, 0600)
+			fmt.Fprintf(os.Stderr, "警告: netplan generate 失败，已恢复旧版配置: %v\n", err)
+			return false, backup
+		}
+	}
+	return true, backup
+}
+
 // ---------------------------------------------------------------------------
 // systemd-networkd persistent overrides
 //
@@ -1584,16 +1781,12 @@ func networkdDNSDropIn(dns []string) string {
 	return b.String()
 }
 
-func networkdGatewayDropIn(iface, gw string) string {
+func networkdGatewayDropIn(gw string) string {
 	ip := net.ParseIP(gw)
 	isV4 := ip != nil && ip.To4() != nil
 	dest := "0.0.0.0/0"
 	if !isV4 {
 		dest = "::/0"
-	}
-	metric := 0
-	if ifi, err := net.InterfaceByName(iface); err == nil && ifi.Index > 0 {
-		metric = 100 + ifi.Index
 	}
 	var b strings.Builder
 	b.WriteString("# Generated by ipconfig. DHCP/RA must not override this default route.\n")
@@ -1609,17 +1802,99 @@ func networkdGatewayDropIn(iface, gw string) string {
 	b.WriteString("Destination=" + dest + "\n")
 	b.WriteString("Gateway=" + gw + "\n")
 	b.WriteString("GatewayOnLink=true\n")
-	if metric > 0 {
-		b.WriteString("Metric=" + strconv.Itoa(metric) + "\n")
+	// No Metric= on purpose: the kernel default (0) keeps this route ahead of
+	// DHCP/RA defaults and any leftover static route with a positive metric.
+	return b.String()
+}
+
+// networkdNoRouteDropIn suppresses only the DHCP/RA supplied default route on
+// an interface that must not own the host default gateway.
+func networkdNoRouteDropIn(gw string) string {
+	ip := net.ParseIP(gw)
+	isV4 := ip != nil && ip.To4() != nil
+	var b strings.Builder
+	b.WriteString("# Generated by ipconfig. Suppress the DHCP/RA default route so the\n")
+	b.WriteString("# configured default gateway stays the only effective default.\n")
+	if isV4 {
+		b.WriteString("[DHCPv4]\nUseRoutes=false\n")
+	} else {
+		b.WriteString("[IPv6AcceptRA]\nUseGateway=false\n")
 	}
 	return b.String()
 }
 
-// persistNetworkdSettings writes persistent DNS/gateway overrides for all
-// interfaces managed by systemd-networkd and asks networkd to apply them.
-// It is best effort: failures are reported as warnings so that the runtime
-// (resolvectl/ip) path can still be attempted.
-func persistNetworkdSettings(ifaces []string, gw string, dns []string) []string {
+// waitNetworkdSettled waits until networkd reports the requested gateway/DNS
+// for all targets, or the timeout expires. networkctl reconfigure is
+// asynchronous, so runtime route changes must not race with it.
+func waitNetworkdSettled(ifaces []string, gw string, dns []string) {
+	if len(ifaces) == 0 || !commandExists("networkctl") {
+		return
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		ok := true
+		for _, iface := range ifaces {
+			out, err := runCmd("networkctl", "--no-pager", "status", iface)
+			if err != nil {
+				ok = false
+				break
+			}
+			if gw != "" && !networkctlFieldContains(out, "Gateway:", gw) {
+				ok = false
+				break
+			}
+			for _, d := range dns {
+				if !networkctlFieldContains(out, "DNS:", d) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				break
+			}
+		}
+		if ok || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func networkctlFieldContains(out, key, value string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, key) && strings.Contains(line, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneNetworkdDropIns removes ipconfig drop-ins of the given kinds that are
+// not in keep. This clears gateway/route suppression written for an interface
+// that is no longer the selected gateway owner.
+func pruneNetworkdDropIns(kinds []string, keep map[string]bool) bool {
+	changed := false
+	for _, kind := range kinds {
+		matches, _ := filepath.Glob("/etc/systemd/network/*.d/" + networkdDropInPrefix + "-" + kind + ".conf")
+		for _, path := range matches {
+			if keep[path] {
+				continue
+			}
+			if err := os.Remove(path); err == nil {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// persistNetworkdSettings writes persistent DNS/gateway overrides for the
+// interfaces managed by systemd-networkd, suppresses default routes on the
+// non-owning interfaces, and asks networkd to apply everything. It is best
+// effort: failures are reported as warnings so that the runtime path can still
+// be attempted.
+func persistNetworkdSettings(gwIfaces, dnsIfaces []string, gw string, dns []string, suppressIfaces []string) []string {
 	if !systemdNetworkdActive() || !commandExists("networkctl") {
 		return nil
 	}
@@ -1629,31 +1904,70 @@ func persistNetworkdSettings(ifaces []string, gw string, dns []string) []string 
 	if pidof("dhcpcd") {
 		fmt.Fprintln(os.Stderr, "警告: 检测到 dhcpcd 正在运行，它可能通过 resolvconf 覆盖 DNS；建议先停止该进程（例如 sudo dhcpcd -x <iface>）")
 	}
+
+	changedSet := map[string]bool{}
 	var changed []string
-	for _, iface := range ifaces {
+	markChanged := func(iface string) {
+		if !changedSet[iface] {
+			changedSet[iface] = true
+			changed = append(changed, iface)
+		}
+	}
+
+	keep := map[string]bool{}
+	for _, iface := range gwIfaces {
+		if path := networkdDropInPath(iface, "gw"); path != "" {
+			keep[path] = true
+		}
+	}
+	for _, iface := range suppressIfaces {
+		if path := networkdDropInPath(iface, "noroute"); path != "" {
+			keep[path] = true
+		}
+	}
+
+	for _, iface := range dnsIfaces {
 		if networkdNetworkFile(iface) == "" {
 			continue
 		}
-		wrote := false
 		if len(dns) > 0 {
 			if err := writeNetworkdDropIn(iface, "dns", networkdDNSDropIn(dns)); err != nil {
 				fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的 DNS 持久配置失败: %v\n", iface, err)
 			} else {
-				wrote = true
+				markChanged(iface)
 			}
-		}
-		if gw != "" {
-			if err := writeNetworkdDropIn(iface, "gw", networkdGatewayDropIn(iface, gw)); err != nil {
-				fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的网关持久配置失败: %v\n", iface, err)
-			} else {
-				wrote = true
-			}
-		}
-		if wrote {
-			changed = append(changed, iface)
 		}
 	}
-	if len(changed) == 0 {
+	for _, iface := range gwIfaces {
+		if networkdNetworkFile(iface) == "" {
+			continue
+		}
+		if gw == "" {
+			continue
+		}
+		if err := writeNetworkdDropIn(iface, "gw", networkdGatewayDropIn(gw)); err != nil {
+			fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的网关持久配置失败: %v\n", iface, err)
+		} else {
+			markChanged(iface)
+		}
+	}
+	for _, iface := range suppressIfaces {
+		if networkdNetworkFile(iface) == "" {
+			continue
+		}
+		if err := writeNetworkdDropIn(iface, "noroute", networkdNoRouteDropIn(gw)); err != nil {
+			fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的默认路由抑制配置失败: %v\n", iface, err)
+		} else {
+			markChanged(iface)
+		}
+	}
+	if gw != "" && pruneNetworkdDropIns([]string{"gw", "noroute"}, keep) {
+		// Removed files need a reload; the removed interface is already cleared
+		// at runtime by setDefaultGateway().
+		changedSet[""] = true
+	}
+
+	if len(changed) == 0 && !changedSet[""] {
 		return nil
 	}
 	if _, err := runCmd("networkctl", "reload"); err != nil {
@@ -1665,6 +1979,7 @@ func persistNetworkdSettings(ifaces []string, gw string, dns []string) []string 
 			fmt.Fprintf(os.Stderr, "警告: 重新配置网卡 %s 失败: %v\n", iface, err)
 		}
 	}
+	waitNetworkdSettled(gwIfaces, gw, dns)
 	return changed
 }
 
@@ -1675,38 +1990,105 @@ type persistOutcome struct {
 }
 
 // persistOverrides writes DNS/gateway settings through the component that owns
-// each link. All persistent work happens before setInterfaceIP(): reactivating
-// a managed link can reset addresses, so the runtime IP must be applied last.
-func persistOverrides(ifaces []string, gw string, dns []string) map[string]persistOutcome {
+// each link. Gateway and DNS may target different interface sets: a host-wide
+// default gateway has exactly one owner, while DNS is applied to every usable
+// link. All persistent work happens before setInterfaceIP(): reactivating a
+// managed link can reset addresses, so the runtime IP must be applied last.
+func persistOverrides(gwIfaces, dnsIfaces []string, gw string, dns []string, globalGateway bool) map[string]persistOutcome {
 	out := map[string]persistOutcome{}
 	if gw == "" && len(dns) == 0 {
 		return out
 	}
-	var networkdIfaces []string
-	for _, iface := range ifaces {
+	gwSet := map[string]bool{}
+	for _, iface := range gwIfaces {
+		if gw != "" {
+			gwSet[iface] = true
+		}
+	}
+	dnsSet := map[string]bool{}
+	for _, iface := range dnsIfaces {
+		if len(dns) > 0 {
+			dnsSet[iface] = true
+		}
+	}
+	all := append(append([]string{}, gwIfaces...), dnsIfaces...)
+
+	var networkdGW, networkdDNS []string
+	for _, iface := range uniq(all) {
+		if iface == "" {
+			continue
+		}
+		if gwSet[iface] {
+			networkdGW = append(networkdGW, iface)
+		}
+		if dnsSet[iface] {
+			networkdDNS = append(networkdDNS, iface)
+		}
+		oc := persistOutcome{dns: dnsSet[iface], gw: gwSet[iface]}
+		g, d := "", []string(nil)
+		if gwSet[iface] {
+			g = gw
+		}
+		if dnsSet[iface] {
+			d = dns
+		}
 		switch detectBackend(iface) {
 		case backendNetworkd:
-			networkdIfaces = append(networkdIfaces, iface)
+			// handled together below
 		case backendNetworkManager:
-			oc, err := persistNetworkManagerSettings(iface, gw, dns)
-			out[iface] = oc
+			got, err := persistNetworkManagerSettings(iface, g, d)
+			out[iface] = mergePersistOutcome(out[iface], got, oc)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的 NetworkManager 持久配置失败: %v\n", iface, err)
 			}
 		case backendOpenWrt:
-			oc, err := persistOpenWrtSettings(iface, gw, dns)
-			out[iface] = oc
+			got, err := persistOpenWrtSettings(iface, g, d)
+			out[iface] = mergePersistOutcome(out[iface], got, oc)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "警告: 写入网卡 %s 的 OpenWrt 持久配置失败: %v\n", iface, err)
 			}
 		}
 	}
-	if len(networkdIfaces) > 0 {
-		for _, iface := range persistNetworkdSettings(networkdIfaces, gw, dns) {
-			out[iface] = persistOutcome{dns: len(dns) > 0, gw: gw != ""}
+
+	// When the gateway was selected host-wide, suppress DHCP/RA default routes
+	// on the other links so the chosen gateway stays the only default.
+	var suppress []string
+	if globalGateway && len(gwIfaces) == 1 && gw != "" {
+		for _, iface := range configurableInterfaces() {
+			if gwSet[iface] {
+				continue
+			}
+			switch detectBackend(iface) {
+			case backendNetworkd:
+				suppress = append(suppress, iface)
+			case backendNetworkManager:
+				if commandExists("nmcli") {
+					resetNetworkManagerGateway(iface)
+				}
+			case backendOpenWrt:
+				if isOpenWrt() && commandExists("uci") {
+					resetOpenWrtGateway(iface)
+				}
+			}
+		}
+	}
+
+	if len(networkdGW) > 0 || len(networkdDNS) > 0 || len(suppress) > 0 {
+		for _, iface := range persistNetworkdSettings(networkdGW, networkdDNS, gw, dns, suppress) {
+			if !gwSet[iface] && !dnsSet[iface] {
+				continue
+			}
+			out[iface] = mergePersistOutcome(out[iface], persistOutcome{dns: dnsSet[iface], gw: gwSet[iface]}, persistOutcome{})
 		}
 	}
 	return out
+}
+
+func mergePersistOutcome(dst, got, want persistOutcome) persistOutcome {
+	return persistOutcome{
+		dns: dst.dns || got.dns || want.dns,
+		gw:  dst.gw || got.gw || want.gw,
+	}
 }
 
 // removeOverrides clears persistent settings written by ipconfig so that DHCP
@@ -1759,7 +2141,7 @@ func removeNetworkdOverrides(ifaces []string, sweep bool) bool {
 		}
 	}
 	for _, iface := range ifaces {
-		for _, kind := range []string{"dns", "gw"} {
+		for _, kind := range []string{"dns", "gw", "noroute"} {
 			remove(networkdDropInPath(iface, kind))
 		}
 	}
@@ -1920,6 +2302,61 @@ func resetNetworkManagerSettings(iface string) bool {
 	return true
 }
 
+// resetNetworkManagerGateway reverts only the gateway fields written by
+// ipconfig. It is used when the host-wide default gateway moves to another
+// interface: the old link keeps its DNS override but must not keep a static
+// default route.
+func resetNetworkManagerGateway(iface string) bool {
+	fields := readState("nm", iface)
+	if len(fields) == 0 {
+		return false
+	}
+	con := ""
+	have := map[string]bool{}
+	for _, f := range fields {
+		if strings.HasPrefix(f, "con=") {
+			con = strings.TrimPrefix(f, "con=")
+			continue
+		}
+		have[f] = true
+	}
+	if con == "" {
+		con = nmConnectionForIface(iface)
+	}
+	if con == "" {
+		return false
+	}
+	var args []string
+	if have["gw4"] {
+		args = append(args, "ipv4.gateway", "", "ipv4.ignore-auto-routes", "no")
+	}
+	if have["gw6"] {
+		args = append(args, "ipv6.gateway", "", "ipv6.ignore-auto-routes", "no")
+	}
+	if len(args) == 0 {
+		return false
+	}
+	base := []string{"connection", "modify", con}
+	if _, err := runCmd("nmcli", append(base, args...)...); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: 恢复 NetworkManager 连接 %s 的网关失败: %v\n", con, err)
+		return false
+	}
+	_, _ = runCmd("nmcli", "connection", "up", con)
+	remain := []string{"con=" + con}
+	for _, f := range fields {
+		if strings.HasPrefix(f, "con=") || f == "gw4" || f == "gw6" {
+			continue
+		}
+		remain = append(remain, f)
+	}
+	if len(remain) == 1 {
+		clearState("nm", iface)
+	} else {
+		writeState("nm", iface, remain)
+	}
+	return true
+}
+
 // persistOpenWrtSettings saves DNS and gateway into UCI. The gateway is stored
 // as an explicit default route and the interface's DHCP default route is
 // suppressed, matching the documented netifd way of overriding a lease.
@@ -1962,17 +2399,42 @@ func resetOpenWrtSettings(iface string) bool {
 		_, _ = runCmd("uci", "-q", "delete", "network."+sec+".ipconfig_dns")
 	}
 	if hasGW {
-		proto := openWrtInterfaceProto(sec)
-		if proto == "" || proto == "static" || proto == "none" {
-			uciRestore(sec, "gateway")
-			uciRestore(sec, "ip6gw")
-		} else {
-			_, _ = runCmd("uci", "-q", "delete", "network.ipconfig_gw4")
-			_, _ = runCmd("uci", "-q", "delete", "network.ipconfig_gw6")
-			uciRestore(sec, "defaultroute")
-		}
-		_, _ = runCmd("uci", "-q", "delete", "network."+sec+".ipconfig_gw")
+		openWrtRestoreGateway(sec)
 	}
+	if _, err := runCmd("uci", "commit", "network"); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: 提交 OpenWrt 网络配置失败: %v\n", err)
+		return false
+	}
+	_ = reloadOpenWrtNetwork()
+	return true
+}
+
+// openWrtRestoreGateway restores the UCI gateway-related options recorded by
+// setGatewayOpenWrt, without touching DNS overrides.
+func openWrtRestoreGateway(sec string) {
+	proto := openWrtInterfaceProto(sec)
+	if proto == "" || proto == "static" || proto == "none" {
+		uciRestore(sec, "gateway")
+		uciRestore(sec, "ip6gw")
+	} else {
+		_, _ = runCmd("uci", "-q", "delete", "network.ipconfig_gw4")
+		_, _ = runCmd("uci", "-q", "delete", "network.ipconfig_gw6")
+		uciRestore(sec, "defaultroute")
+	}
+	_, _ = runCmd("uci", "-q", "delete", "network."+sec+".ipconfig_gw")
+}
+
+// resetOpenWrtGateway reverts only the gateway override for a link that no
+// longer owns the host-wide default gateway.
+func resetOpenWrtGateway(iface string) bool {
+	sec := findUCINetworkSection(iface)
+	if sec == "" {
+		return false
+	}
+	if _, hasGW := uciGet(sec, "ipconfig_gw"); !hasGW {
+		return false
+	}
+	openWrtRestoreGateway(sec)
 	if _, err := runCmd("uci", "commit", "network"); err != nil {
 		fmt.Fprintf(os.Stderr, "警告: 提交 OpenWrt 网络配置失败: %v\n", err)
 		return false
